@@ -1,0 +1,10 @@
+{
+  "name": "ANIDA VOX 3DX — Laboratorio Volumétrico de Postproducción Sonora",
+  "description": "Suite profesional y pedagógica de postproducción sonora volumétrica en 3D, diarización multi-hablante, separación de stems y herramientas DSP cinematográficas para estudiantes audiovisuales y realizadores.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
