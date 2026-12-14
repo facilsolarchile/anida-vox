@@ -8,7 +8,10 @@ import {
   Play,
   Plus,
   Repeat,
+  Scissors,
   SkipBack,
+  VolumeX,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -45,10 +48,16 @@ interface MultitrackTimelineProps {
   onDownloadSpeakerWav?: (id: string) => void;
   onAddSpeaker: () => void;
   onSelectPoints: (ids: Set<number>) => void;
+  onAttenuateTimeRange?: (
+    startSec: number,
+    endSec: number,
+    mode: 'silence' | 'roomtone',
+  ) => void;
 }
 
 const RULER_H = 24;
 const ROW_H = 56;
+const MAX_ZOOM = 200;
 
 function rmsToDbLabel(rms: number): {db: number; pct: number} {
   if (rms <= 1e-4) return {db: -60, pct: 0};
@@ -57,24 +66,75 @@ function rmsToDbLabel(rms: number): {db: number; pct: number} {
   return {db: Math.round(db), pct};
 }
 
-function computePeakEnvelope(buf: AudioBuffer | null | undefined, maxBins = 1600): Float32Array {
-  if (!buf) return new Float32Array(0);
-  const ch = buf.getChannelData(0);
-  const numBins = Math.min(maxBins, Math.max(160, Math.round(buf.duration * 50)));
-  const peaks = new Float32Array(numBins);
-  const step = Math.max(1, Math.floor(ch.length / numBins));
-  for (let b = 0; b < numBins; b++) {
-    let max = 0;
-    const start = b * step;
-    const end = Math.min(ch.length, start + step);
-    const stride = Math.max(1, Math.floor(step / 16));
-    for (let i = start; i < end; i += stride) {
-      const a = Math.abs(ch[i]);
-      if (a > max) max = a;
+/**
+ * Renders true sample-by-sample Peak (min/max envelope) + inner RMS energy
+ * for the visible time window [viewStartSec, viewEndSec] inside a fixed-size
+ * viewport canvas (prevents browser canvas memory blanking up to 200X zoom).
+ */
+function drawBufferViewportWaveform(
+  ctx: CanvasRenderingContext2D,
+  buf: AudioBuffer,
+  viewStartSec: number,
+  viewEndSec: number,
+  viewW: number,
+  midY: number,
+  maxHalfH: number,
+  color: string,
+  alpha: number,
+) {
+  const sr = buf.sampleRate;
+  const ch0 = buf.getChannelData(0);
+  const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
+  const totalSamples = ch0.length;
+  const viewDur = Math.max(1e-6, viewEndSec - viewStartSec);
+  const cols = Math.max(1, Math.floor(viewW));
+
+  ctx.fillStyle = color;
+
+  for (let px = 0; px < cols; px++) {
+    const t0 = viewStartSec + (px / viewW) * viewDur;
+    const t1 = viewStartSec + ((px + 1) / viewW) * viewDur;
+    const s0 = Math.max(0, Math.min(totalSamples - 1, Math.floor(t0 * sr)));
+    const s1 = Math.max(s0 + 1, Math.min(totalSamples, Math.ceil(t1 * sr)));
+    const span = s1 - s0;
+    const stride = span > 48 ? Math.floor(span / 24) : 1;
+
+    let minVal = 0;
+    let maxVal = 0;
+    let sqSum = 0;
+    let count = 0;
+
+    for (let i = s0; i < s1; i += stride) {
+      const sample = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      if (sample < minVal) minVal = sample;
+      if (sample > maxVal) maxVal = sample;
+      sqSum += sample * sample;
+      count++;
     }
-    peaks[b] = max;
+
+    const peakAbs = Math.max(Math.abs(minVal), Math.abs(maxVal));
+    if (peakAbs < 0.0008) {
+      // Digital silence (-62 dB or lower): crisp flat 1px floor line
+      ctx.globalAlpha = alpha * 0.45;
+      ctx.fillRect(px, midY - 0.5, 1, 1);
+      continue;
+    }
+
+    const rms = Math.sqrt(sqSum / Math.max(1, count));
+    const topPeak = Math.min(maxHalfH, Math.max(1.2, maxVal * maxHalfH * 1.08));
+    const botPeak = Math.min(maxHalfH, Math.max(1.2, -minVal * maxHalfH * 1.08));
+    const peakHeight = Math.max(2, topPeak + botPeak);
+
+    // Outer asymmetric Peak silhouette (reveals transients, thumps & sibilance)
+    ctx.globalAlpha = alpha * 0.44;
+    ctx.fillRect(px, midY - topPeak, 1, peakHeight);
+
+    // Inner dense RMS core
+    const rmsH = Math.min(maxHalfH, Math.max(1, rms * maxHalfH * 1.18));
+    ctx.globalAlpha = Math.min(1, alpha * 0.96);
+    ctx.fillRect(px, midY - rmsH, 1, rmsH * 2);
   }
-  return peaks;
+  ctx.globalAlpha = 1;
 }
 
 export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
@@ -102,52 +162,62 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
   onDownloadSpeakerWav,
   onAddSpeaker,
   onSelectPoints,
+  onAttenuateTimeRange,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [zoom, setZoom] = useState(1);
   const [containerWidth, setContainerWidth] = useState(720);
+  const [scrollLeft, setScrollLeft] = useState(0);
   const [autoScroll, setAutoScroll] = useState(true);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
-  const isScrubbingRef = useRef(false);
+  const [selRange, setSelRange] = useState<{startSec: number; endSec: number} | null>(null);
 
-  const maxZoom = useMemo(
-    () => Math.max(40, Math.min(200, Math.ceil(Math.max(1, duration) * 5))),
-    [duration],
-  );
+  const dragStateRef = useRef<{
+    mode: 'none' | 'ruler' | 'range-pending' | 'range';
+    startClientX: number;
+    startTime: number;
+  }>({mode: 'none', startClientX: 0, startTime: 0});
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => {
       setContainerWidth(Math.max(320, el.clientWidth));
+      setScrollLeft(el.scrollLeft);
     });
     ro.observe(el);
     setContainerWidth(Math.max(320, el.clientWidth));
     return () => ro.disconnect();
   }, []);
 
+  // Esc clears active waveform range selection
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelRange(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Reset range selection if a new audio buffer is loaded
+  useEffect(() => {
+    setSelRange(null);
+  }, [originalBuffer]);
+
   const totalWidth = Math.max(containerWidth, Math.round(containerWidth * zoom));
   const totalCanvasHeight = RULER_H + ROW_H * (1 + speakers.length);
 
-  // Original / Master waveform envelope peaks
-  const originalPeaks = useMemo(() => {
-    const buf = abMode === 'original' ? originalBuffer : cleanedBuffer || originalBuffer;
-    return computePeakEnvelope(buf);
-  }, [abMode, cleanedBuffer, originalBuffer]);
-
-  // Real separated AudioBuffer waveform peaks per character
-  const speakerPeaksMap = useMemo(() => {
-    const map = new Map<string, Float32Array>();
-    if (!speakerBuffers) return map;
-    for (const sp of speakers) {
-      const buf = speakerBuffers.get(sp.id);
-      if (buf) {
-        map.set(sp.id, computePeakEnvelope(buf));
-      }
+  // Clamp scrollLeft cleanly if zoom decreases
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, totalWidth - containerWidth);
+    if (el.scrollLeft > maxScroll) {
+      el.scrollLeft = maxScroll;
+      setScrollLeft(maxScroll);
     }
-    return map;
-  }, [speakerBuffers, speakers]);
+  }, [containerWidth, totalWidth]);
 
   // Live dB meters per track around currentTime reading directly from separated AudioBuffers
   const liveMeters = useMemo(() => {
@@ -207,26 +277,34 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
   // Auto-keep playhead visible when zoomed in
   useEffect(() => {
     if (!autoScroll || !scrollRef.current || duration <= 0 || zoom <= 1.05) return;
+    if (dragStateRef.current.mode !== 'none') return;
     const el = scrollRef.current;
     const playheadX = (currentTime / duration) * totalWidth;
     const left = el.scrollLeft;
     const right = left + el.clientWidth;
     if (playheadX < left + 40 || playheadX > right - 40) {
-      el.scrollLeft = Math.max(0, playheadX - el.clientWidth * 0.35);
+      const nextLeft = Math.max(
+        0,
+        Math.min(totalWidth - el.clientWidth, playheadX - el.clientWidth * 0.35),
+      );
+      el.scrollLeft = nextLeft;
+      setScrollLeft(nextLeft);
     }
   }, [autoScroll, currentTime, duration, totalWidth, zoom]);
 
-  // Paint high-DPI Multitrack Canvas (Ruler + Original + Real Separated Speaker Waveforms)
+  // Sticky Virtual Viewport Paint (High-Res PCM Peaks + RMS up to 200X without canvas memory overflow)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const renderW = totalWidth;
+    const viewW = Math.max(1, containerWidth);
     const renderH = totalCanvasHeight;
 
-    if (canvas.width !== renderW * dpr || canvas.height !== renderH * dpr) {
-      canvas.width = renderW * dpr;
-      canvas.height = renderH * dpr;
+    const pixelW = Math.round(viewW * dpr);
+    const pixelH = Math.round(renderH * dpr);
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
     }
 
     const ctx = canvas.getContext('2d');
@@ -237,15 +315,15 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
 
     // Base background
     ctx.fillStyle = '#0c0f12';
-    ctx.fillRect(0, 0, renderW, renderH);
+    ctx.fillRect(0, 0, viewW, renderH);
 
     // Top Ruler
     ctx.fillStyle = '#12171d';
-    ctx.fillRect(0, 0, renderW, RULER_H);
+    ctx.fillRect(0, 0, viewW, RULER_H);
     ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.beginPath();
     ctx.moveTo(0, RULER_H);
-    ctx.lineTo(renderW, RULER_H);
+    ctx.lineTo(viewW, RULER_H);
     ctx.stroke();
 
     // Alternating lane backgrounds, horizontal dividers & subtle centerlines
@@ -253,34 +331,44 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
       const y0 = RULER_H + r * ROW_H;
       if (r % 2 === 1) {
         ctx.fillStyle = 'rgba(255,255,255,0.018)';
-        ctx.fillRect(0, y0, renderW, ROW_H);
+        ctx.fillRect(0, y0, viewW, ROW_H);
       }
-      // Subtle zero-line centerline so flat silent sections are unmistakably readable
       ctx.strokeStyle = 'rgba(255,255,255,0.07)';
       ctx.beginPath();
       ctx.moveTo(0, y0 + ROW_H * 0.5);
-      ctx.lineTo(renderW, y0 + ROW_H * 0.5);
+      ctx.lineTo(viewW, y0 + ROW_H * 0.5);
       ctx.stroke();
 
       ctx.strokeStyle = 'rgba(255,255,255,0.06)';
       ctx.beginPath();
       ctx.moveTo(0, y0 + ROW_H);
-      ctx.lineTo(renderW, y0 + ROW_H);
+      ctx.lineTo(viewW, y0 + ROW_H);
       ctx.stroke();
     }
 
     if (duration > 0) {
-      const pxPerSec = renderW / duration;
+      const maxScroll = Math.max(0, totalWidth - viewW);
+      const effScroll = Math.max(0, Math.min(maxScroll, scrollLeft));
+      const viewStartSec = (effScroll / totalWidth) * duration;
+      const viewEndSec = ((effScroll + viewW) / totalWidth) * duration;
+      const viewDur = Math.max(1e-6, viewEndSec - viewStartSec);
+      const timeToViewX = (t: number) => ((t - viewStartSec) / viewDur) * viewW;
+
+      const pxPerSec = totalWidth / duration;
       const numericFps = getNumericFps(fps);
       const pxPerFrame = pxPerSec / numericFps;
 
-      // Frame ticks when zoomed in
+      // Visible Frame ticks when zoomed in
       if (pxPerFrame >= 8) {
-        const frameCount = Math.floor(duration * numericFps);
+        const fStart = Math.max(0, Math.floor(viewStartSec * numericFps));
+        const fEnd = Math.min(
+          Math.ceil(duration * numericFps),
+          Math.ceil(viewEndSec * numericFps),
+        );
         ctx.strokeStyle = 'rgba(200, 166, 66, 0.12)';
         ctx.lineWidth = 1;
-        for (let f = 0; f <= frameCount; f++) {
-          const x = (f / numericFps / duration) * renderW;
+        for (let f = fStart; f <= fEnd; f++) {
+          const x = timeToViewX(f / numericFps);
           ctx.beginPath();
           ctx.moveTo(x, RULER_H);
           ctx.lineTo(x, renderH);
@@ -288,8 +376,8 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
         }
       }
 
-      // Adaptive time ruler labels
-      const candidates = [0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30];
+      // Adaptive time ruler labels over visible window
+      const candidates = [0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30];
       let stepSec = 10;
       for (const c of candidates) {
         if (c * pxPerSec >= 68) {
@@ -301,8 +389,10 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
       ctx.fillStyle = '#8f9baa';
       ctx.textBaseline = 'middle';
 
-      for (let t = 0; t <= duration + 1e-6; t += stepSec) {
-        const x = (t / duration) * renderW;
+      const firstTick = Math.max(0, Math.floor(viewStartSec / stepSec) * stepSec);
+      for (let t = firstTick; t <= Math.min(duration + 1e-6, viewEndSec + stepSec); t += stepSec) {
+        const x = timeToViewX(t);
+        if (x < -40 || x > viewW + 10) continue;
         ctx.strokeStyle = 'rgba(255,255,255,0.16)';
         ctx.beginPath();
         ctx.moveTo(x, 15);
@@ -314,54 +404,52 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
             : stepSec < 1
               ? `${t.toFixed(2)}s`
               : `${t.toFixed(1)}s`;
-        if (x + 42 < renderW) ctx.fillText(label, x + 3, 11);
+        if (x + 42 < viewW) ctx.fillText(label, x + 3, 11);
       }
 
-      const drawRealWaveform = (
-        peaks: Float32Array,
-        midY: number,
-        maxHalfH: number,
-        color: string,
-        alpha: number,
-      ) => {
-        if (peaks.length === 0) return;
-        ctx.fillStyle = color;
-        ctx.globalAlpha = alpha;
-        const binW = renderW / peaks.length;
-        for (let b = 0; b < peaks.length; b++) {
-          const p = peaks[b];
-          // Draw true flat 1px line when signal is at -60 dB silence floor (< 0.004)
-          const amp = p < 0.004 ? 0.6 : Math.max(1.5, Math.min(maxHalfH, p * maxHalfH * 1.15));
-          ctx.fillRect(b * binW, midY - amp, Math.max(1, binW - 0.35), amp * 2);
-        }
-        ctx.globalAlpha = 1;
-      };
+      // Row 0: High-Res Real PCM Peak + RMS Master / Original Waveform
+      const masterBuf = abMode === 'original' ? originalBuffer : cleanedBuffer || originalBuffer;
+      if (masterBuf) {
+        drawBufferViewportWaveform(
+          ctx,
+          masterBuf,
+          viewStartSec,
+          viewEndSec,
+          viewW,
+          RULER_H + ROW_H * 0.5,
+          ROW_H * 0.43,
+          abMode === 'original' ? '#8b99ab' : '#c8a642',
+          0.84,
+        );
+      }
 
-      // Row 0: Original / Master Waveform
-      drawRealWaveform(
-        originalPeaks,
-        RULER_H + ROW_H * 0.5,
-        ROW_H * 0.42,
-        abMode === 'original' ? '#8b99ab' : '#c8a642',
-        0.78,
-      );
-
-      // Rows 1..N: Real Separated Character Waveforms (flat line when silent!)
+      // Rows 1..N: Real Separated Character PCM Waveforms
       const anySolo = speakers.some((s) => s.solo);
       speakers.forEach((sp, idx) => {
         const midY = RULER_H + (1 + idx) * ROW_H + ROW_H * 0.5;
         const muted = sp.muted || (anySolo && !sp.solo);
-        const peaks = speakerPeaksMap.get(sp.id);
+        const spBuf = speakerBuffers?.get(sp.id);
 
-        if (peaks && peaks.length > 0) {
-          drawRealWaveform(peaks, midY, ROW_H * 0.42, sp.color, muted ? 0.22 : 0.92);
+        if (spBuf) {
+          drawBufferViewportWaveform(
+            ctx,
+            spBuf,
+            viewStartSec,
+            viewEndSec,
+            viewW,
+            midY,
+            ROW_H * 0.43,
+            sp.color,
+            muted ? 0.22 : 0.94,
+          );
         } else {
-          // Fallback to 10ms speech points while isolated buffers render
+          // Fallback to speech points while isolated buffers render
           for (const pt of points) {
             if (pt.erased) continue;
+            if (pt.time + pt.duration < viewStartSec || pt.time > viewEndSec) continue;
             if (pt.speakerId !== sp.id && pt.secondarySpeakerId !== sp.id) continue;
-            const x = (pt.time / duration) * renderW;
-            const w = Math.max(1.6, (pt.duration / duration) * renderW - 0.4);
+            const x = timeToViewX(pt.time);
+            const w = Math.max(1.6, (pt.duration / viewDur) * viewW - 0.4);
             const maxH = ROW_H - 14;
             const barH = Math.min(maxH, Math.max(4, pt.rms * maxH * 2.2));
             ctx.fillStyle = selectedPointIds.has(pt.id) ? '#ffffff' : sp.color;
@@ -372,9 +460,40 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
         }
       });
 
+      // Active Manual Selection Range [t1, t2] for thump attenuation
+      if (selRange && selRange.endSec - selRange.startSec >= 0.002) {
+        const x1 = Math.max(0, Math.min(viewW, timeToViewX(selRange.startSec)));
+        const x2 = Math.max(0, Math.min(viewW, timeToViewX(selRange.endSec)));
+        if (x2 > 0 && x1 < viewW) {
+          const drawX1 = timeToViewX(selRange.startSec);
+          const drawX2 = timeToViewX(selRange.endSec);
+          const selW = Math.max(2, drawX2 - drawX1);
+          ctx.fillStyle = 'rgba(200, 166, 66, 0.22)';
+          ctx.fillRect(drawX1, RULER_H, selW, renderH - RULER_H);
+
+          ctx.strokeStyle = '#f5dfa0';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(drawX1, RULER_H);
+          ctx.lineTo(drawX1, renderH);
+          ctx.moveTo(drawX2, RULER_H);
+          ctx.lineTo(drawX2, renderH);
+          ctx.stroke();
+
+          const msLabel = `${Math.round((selRange.endSec - selRange.startSec) * 1000)} ms`;
+          const badgeW = Math.max(46, msLabel.length * 6.5 + 10);
+          const badgeX = Math.min(viewW - badgeW - 4, Math.max(4, drawX1));
+          ctx.fillStyle = '#c8a642';
+          ctx.fillRect(badgeX, RULER_H + 3, badgeW, 16);
+          ctx.fillStyle = '#0c0f12';
+          ctx.font = 'bold 10px "JetBrains Mono", monospace';
+          ctx.fillText(msLabel, badgeX + 5, RULER_H + 11);
+        }
+      }
+
       // Hover guide line
-      if (hoverTime !== null) {
-        const hx = (hoverTime / duration) * renderW;
+      if (hoverTime !== null && hoverTime >= viewStartSec && hoverTime <= viewEndSec) {
+        const hx = timeToViewX(hoverTime);
         ctx.strokeStyle = 'rgba(255,255,255,0.32)';
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -383,22 +502,24 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
         ctx.stroke();
       }
 
-      // Full-height Playhead Needle + Gold Cap
-      const px = (currentTime / duration) * renderW;
-      ctx.fillStyle = '#f5dfa0';
-      ctx.beginPath();
-      ctx.moveTo(px - 5, 0);
-      ctx.lineTo(px + 5, 0);
-      ctx.lineTo(px, 8);
-      ctx.closePath();
-      ctx.fill();
+      // Full-height Playhead Needle + Gold Cap (when visible in viewport)
+      if (currentTime >= viewStartSec - 0.05 && currentTime <= viewEndSec + 0.05) {
+        const px = timeToViewX(currentTime);
+        ctx.fillStyle = '#f5dfa0';
+        ctx.beginPath();
+        ctx.moveTo(px - 5, 0);
+        ctx.lineTo(px + 5, 0);
+        ctx.lineTo(px, 8);
+        ctx.closePath();
+        ctx.fill();
 
-      ctx.strokeStyle = '#f5dfa0';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, renderH);
-      ctx.stroke();
+        ctx.strokeStyle = '#f5dfa0';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px, renderH);
+        ctx.stroke();
+      }
     } else {
       ctx.fillStyle = '#6c7887';
       ctx.font = '12px "Plus Jakarta Sans", sans-serif';
@@ -412,30 +533,36 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
     ctx.restore();
   }, [
     abMode,
+    cleanedBuffer,
+    containerWidth,
     currentTime,
     duration,
     fps,
     hoverTime,
-    originalPeaks,
+    originalBuffer,
     points,
+    scrollLeft,
+    selRange,
     selectedPointIds,
-    speakerPeaksMap,
+    speakerBuffers,
     speakers,
     totalCanvasHeight,
     totalWidth,
   ]);
 
   const timeFromClientX = (clientX: number): number => {
-    const canvas = canvasRef.current;
-    if (!canvas || duration <= 0) return 0;
-    const rect = canvas.getBoundingClientRect();
-    const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const el = scrollRef.current;
+    if (!el || duration <= 0) return 0;
+    const rect = el.getBoundingClientRect();
+    const localX = clientX - rect.left + el.scrollLeft;
+    const pct = Math.max(0, Math.min(1, localX / totalWidth));
     return pct * duration;
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!duration) return;
     const t = timeFromClientX(e.clientX);
+
     if (e.shiftKey) {
       const tol = Math.max(0.015, duration / (totalWidth * 0.25));
       const next = new Set(selectedPointIds);
@@ -448,30 +575,97 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
       onSelectPoints(next);
       return;
     }
-    isScrubbingRef.current = true;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const localY = e.clientY - rect.top;
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    onSeek(t);
+
+    if (localY <= RULER_H) {
+      dragStateRef.current = {mode: 'ruler', startClientX: e.clientX, startTime: t};
+      onSeek(t);
+    } else {
+      dragStateRef.current = {mode: 'range-pending', startClientX: e.clientX, startTime: t};
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!duration) return;
     const t = timeFromClientX(e.clientX);
     setHoverTime(t);
-    if (isScrubbingRef.current) onSeek(t);
+
+    const st = dragStateRef.current;
+    if (st.mode === 'ruler') {
+      onSeek(t);
+    } else if (st.mode === 'range-pending' || st.mode === 'range') {
+      if (st.mode === 'range-pending' && Math.abs(e.clientX - st.startClientX) > 4) {
+        st.mode = 'range';
+      }
+      if (st.mode === 'range') {
+        setSelRange({
+          startSec: Math.min(st.startTime, t),
+          endSec: Math.max(st.startTime, t),
+        });
+      }
+    }
   };
 
   const handlePointerUp = () => {
-    isScrubbingRef.current = false;
+    const st = dragStateRef.current;
+    if (st.mode === 'range-pending') {
+      setSelRange(null);
+      onSeek(st.startTime);
+    } else if (st.mode === 'range') {
+      setSelRange((curr) => {
+        if (!curr || curr.endSec - curr.startSec < 0.005) {
+          onSeek(st.startTime);
+          return null;
+        }
+        onSeek(curr.startSec);
+        return curr;
+      });
+    }
+    dragStateRef.current = {mode: 'none', startClientX: 0, startTime: 0};
+  };
+
+  const applyZoomAnchored = (nextZoomRaw: number, anchorClientX?: number) => {
+    const nextZoom = Math.max(1, Math.min(MAX_ZOOM, Number(nextZoomRaw.toFixed(1))));
+    const el = scrollRef.current;
+    if (el && duration > 0) {
+      const rect = el.getBoundingClientRect();
+      const offsetInView =
+        anchorClientX !== undefined
+          ? Math.max(0, Math.min(el.clientWidth, anchorClientX - rect.left))
+          : Math.max(
+              0,
+              Math.min(el.clientWidth, (currentTime / duration) * totalWidth - el.scrollLeft),
+            );
+      const anchorTime = ((el.scrollLeft + offsetInView) / totalWidth) * duration;
+      const nextTotalW = Math.max(containerWidth, Math.round(containerWidth * nextZoom));
+      const nextScroll = Math.max(
+        0,
+        Math.min(nextTotalW - el.clientWidth, (anchorTime / duration) * nextTotalW - offsetInView),
+      );
+      setZoom(nextZoom);
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollLeft = nextScroll;
+          setScrollLeft(nextScroll);
+        }
+      });
+      return;
+    }
+    setZoom(nextZoom);
   };
 
   const handleWheelZoom = (e: React.WheelEvent<HTMLDivElement>) => {
     if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && !e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.2 : 0.84;
-    setZoom((z) => Math.max(1, Math.min(maxZoom, Number((z * factor).toFixed(1)))));
+    const factor = e.deltaY < 0 ? 1.25 : 0.8;
+    applyZoomAnchored(zoom * factor, e.clientX);
   };
 
   const hasBuffer = Boolean(originalBuffer);
+  const hasActiveRange = Boolean(selRange && selRange.endSec - selRange.startSec >= 0.005);
 
   return (
     <section className="rounded-xl bg-[#151a20] border border-white/[0.08] overflow-hidden flex flex-col">
@@ -540,9 +734,51 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
           <div className="ml-2 font-mono text-sm font-semibold text-[#f5dfa0] bg-[#0c0f12] border border-white/10 rounded-lg px-3 py-1.5 tabular-nums tracking-wider">
             {formatTimecode(currentTime, fps)}
           </div>
+
+          {hasActiveRange && selRange && onAttenuateTimeRange && (
+            <div className="ml-2 flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#c8a642]/15 border border-[#c8a642]/50">
+              <span className="font-mono text-[11px] text-[#f5dfa0] tabular-nums">
+                {selRange.startSec.toFixed(2)}s–{selRange.endSec.toFixed(2)}s (
+                {Math.round((selRange.endSec - selRange.startSec) * 1000)}ms)
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onAttenuateTimeRange(selRange.startSec, selRange.endSec, 'silence');
+                  setSelRange(null);
+                }}
+                title="Atenúa golpes o picos seleccionados a -48 dB con crossfade Hann de 15 ms"
+                className="px-2.5 py-1 rounded bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <VolumeX className="w-3.5 h-3.5" />
+                <span>Silenciar / Atenuar Golpe</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onAttenuateTimeRange(selRange.startSec, selRange.endSec, 'roomtone');
+                  setSelRange(null);
+                }}
+                title="Reemplaza el golpe por Room Tone natural con crossfade Hann de 15 ms"
+                className="px-2 py-1 rounded bg-[#0c0f12] hover:bg-[#1e252e] border border-white/15 text-[#cfd8e3] text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Scissors className="w-3 h-3 text-[#c8a642]" />
+                <span>Room Tone</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelRange(null)}
+                title="Limpiar selección (Esc)"
+                aria-label="Limpiar selección"
+                className="p-0.5 text-[#a4b0be] hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* Center/Right: A/B Comparator & Horizontal Zoom */}
+        {/* Center/Right: A/B Comparator & Horizontal Zoom (1X-200X) */}
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0c0f12] border border-white/10">
             <button
@@ -572,7 +808,7 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
           <div className="flex items-center gap-1.5 bg-[#0c0f12] border border-white/10 rounded-lg px-2 py-1">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(1, Number((z / 1.5).toFixed(1))))}
+              onClick={() => applyZoomAnchored(zoom / 1.5)}
               title="Alejar zoom"
               className="text-[#9aa6b4] hover:text-white cursor-pointer"
             >
@@ -581,28 +817,28 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
             <input
               type="range"
               min={1}
-              max={maxZoom}
-              step={0.5}
+              max={MAX_ZOOM}
+              step={1}
               value={zoom}
-              onChange={(e) => setZoom(Number(e.target.value))}
+              onChange={(e) => applyZoomAnchored(Number(e.target.value))}
               aria-label="Zoom horizontal multipista"
               className="w-20 accent-[#c8a642] cursor-pointer"
             />
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(maxZoom, Number((z * 1.5).toFixed(1))))}
-              title="Acercar zoom"
+              onClick={() => applyZoomAnchored(zoom * 1.5)}
+              title="Acercar zoom (hasta 200x)"
               className="text-[#9aa6b4] hover:text-white cursor-pointer"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
-            <span className="font-mono text-[11px] text-[#f5dfa0] w-9 text-right tabular-nums">
+            <span className="font-mono text-[11px] text-[#f5dfa0] w-10 text-right tabular-nums">
               {zoom.toFixed(0)}x
             </span>
             {zoom > 1 && (
               <button
                 type="button"
-                onClick={() => setZoom(1)}
+                onClick={() => applyZoomAnchored(1)}
                 title="Ajustar a pantalla"
                 className="text-[#8f9baa] hover:text-white px-1 border-l border-white/10 cursor-pointer"
               >
@@ -740,31 +976,37 @@ export const MultitrackTimeline: React.FC<MultitrackTimelineProps> = ({
           })}
         </div>
 
-        {/* Right Scrollable Synchronized Canvas Lanes */}
+        {/* Right Scrollable Virtual Viewport Canvas (Supports 1X–200X zoom cleanly) */}
         <div
           ref={scrollRef}
+          onScroll={(e) => setScrollLeft(e.currentTarget.scrollLeft)}
           onWheel={handleWheelZoom}
           className="flex-1 overflow-x-auto bg-[#0c0f12]"
         >
-          <canvas
-            ref={canvasRef}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerLeave={() => {
-              setHoverTime(null);
-              handlePointerUp();
-            }}
+          <div
             style={{width: `${totalWidth}px`, height: `${totalCanvasHeight}px`}}
-            className="block cursor-crosshair"
-          />
+            className="relative"
+          >
+            <canvas
+              ref={canvasRef}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerLeave={() => {
+                setHoverTime(null);
+                handlePointerUp();
+              }}
+              style={{width: `${containerWidth}px`, height: `${totalCanvasHeight}px`}}
+              className="block sticky left-0 cursor-crosshair"
+            />
+          </div>
         </div>
       </div>
 
       {/* Compact Timeline Footer Hint & Quick Add Track */}
       <div className="px-4 py-2 border-t border-white/[0.06] bg-[#11151a] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7c8795]">
         <span>
-          S = Escuchar Solo · M = Silenciar · WAV = Descargar pista separada · Rueda = Zoom · Espacio = Play/Pausa
+          Arrastra sobre la onda para marcar un golpe y silenciarlo (15 ms crossfade) · Regla = Scrub · Rueda = Zoom (1x–200x)
         </span>
         <button
           type="button"

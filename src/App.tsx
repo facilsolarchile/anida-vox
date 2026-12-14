@@ -50,6 +50,7 @@ import {
   logProjectMetricSilently,
 } from './utils/api';
 import {
+  attenuateBufferRangeWithCrossfade,
   audioBufferToWavBlob,
   autoAnalyzeImportedAudio,
   buildChunkRanges16k,
@@ -560,6 +561,83 @@ export default function App() {
         setStatusNotice(
           `${result.speakers.length} ${result.speakers.length === 1 ? 'personaje detectado' : 'personajes detectados'} (${enginesUsed}) · Listos para aislar y exportar.`,
         );
+
+        // Automatic non-blocking background MossFormer2 R2 refinement strictly on overlap blocks
+        const autoOverlaps = computeOverlapBlockRangesSec(result.points);
+        const speechSepSlot = getNeuralTelemetrySnapshot().slots.speech_sep;
+        if (
+          !result.usedSpeechSepOnnx &&
+          result.speakers.length >= 2 &&
+          autoOverlaps.length > 0 &&
+          speechSepSlot.status !== 'fallback'
+        ) {
+          void (async () => {
+            if (importJobIdRef.current !== jobId) return;
+            setRefiningOverlaps(true);
+            setOverlapRefineLabel('MossFormer2 R2 (auto)...');
+            try {
+              const ch0 = decoded.getChannelData(0);
+              const ch1 =
+                decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : ch0;
+              const mono = new Float32Array(decoded.length);
+              for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
+
+              const neuralSep = await runNeuralSpeechSeparation(
+                mono,
+                decoded.sampleRate,
+                result.speakers,
+                result.points,
+                {
+                  overlapRangesSec: autoOverlaps,
+                  onProgress: (done, total, msg) => {
+                    if (importJobIdRef.current !== jobId) return;
+                    setOverlapRefineLabel(
+                      done < total ? `MossFormer2 ${done + 1}/${total}` : 'Actualizando...',
+                    );
+                    setStatusNotice(msg);
+                  },
+                },
+              );
+
+              if (
+                importJobIdRef.current !== jobId ||
+                !neuralSep?.usedNeural ||
+                neuralSep.streamsBySpeakerId.size === 0
+              ) {
+                return;
+              }
+
+              cachedNeuralStreamsRef.current = neuralSep.streamsBySpeakerId;
+              const [refinedCleaned, refinedIsolated] = await Promise.all([
+                renderCleanedAudioBuffer(decoded, environment, cleanup, result.points, result.speakers, {
+                  cachedNeuralStreams: neuralSep.streamsBySpeakerId,
+                  skipNeuralDenoise: true,
+                }),
+                renderAllSpeakerIsolatedBuffers(
+                  decoded,
+                  environment,
+                  cleanup,
+                  result.points,
+                  result.speakers,
+                  neuralSep.streamsBySpeakerId,
+                  true,
+                ),
+              ]);
+              if (importJobIdRef.current !== jobId) return;
+
+              setCleanedBuffer(refinedCleaned);
+              setSpeakerBuffers(refinedIsolated);
+              setStatusNotice(
+                `Overlaps separados automáticamente con MossFormer2 R2 (${neuralSep.blocksProcessed} bloque(s) de 4s) · Turnos en silencio 0.0.`,
+              );
+            } finally {
+              if (importJobIdRef.current === jobId) {
+                setRefiningOverlaps(false);
+                setOverlapRefineLabel('');
+              }
+            }
+          })();
+        }
       } finally {
         if (importJobIdRef.current === jobId) setProcessingDsp(false);
       }
@@ -869,6 +947,54 @@ export default function App() {
     logMetric('Sesión Guardada 3DX', originalBuffer?.duration || 0);
     setStatusNotice('Sesión registrada en la bitácora académica ANIDA.');
   };
+
+  const handleAttenuateTimeRange = useCallback(
+    (startSec: number, endSec: number, mode: 'silence' | 'roomtone') => {
+      if (!originalBuffer) return;
+      const updated = attenuateBufferRangeWithCrossfade(
+        originalBuffer,
+        startSec,
+        endSec,
+        mode,
+        15,
+      );
+
+      // Apply exact same 15ms Hann fade to any cached MossFormer2 streams so separation stays aligned
+      if (cachedNeuralStreamsRef.current) {
+        const sr = originalBuffer.sampleRate;
+        const s0 = Math.max(0, Math.floor(startSec * sr));
+        const s1 = Math.min(originalBuffer.length, Math.ceil(endSec * sr));
+        const fadeSamples = Math.min(
+          Math.floor((15 / 1000) * sr),
+          Math.max(1, Math.floor((s1 - s0) * 0.45)),
+        );
+        const attGain = mode === 'roomtone' ? 0.002 : 0.004;
+        cachedNeuralStreamsRef.current.forEach((stream) => {
+          for (let i = s0; i < s1 && i < stream.length; i++) {
+            let w = 1.0;
+            const dIn = i - s0;
+            const dOut = s1 - 1 - i;
+            if (dIn < fadeSamples) {
+              w = 0.5 * (1 - Math.cos((Math.PI * dIn) / fadeSamples));
+            } else if (dOut < fadeSamples) {
+              w = 0.5 * (1 - Math.cos((Math.PI * dOut) / fadeSamples));
+            }
+            stream[i] = stream[i] * ((1 - w) + w * attGain);
+          }
+        });
+      }
+
+      skipNextAutoExtractRef.current = true;
+      setOriginalBuffer(updated);
+      const ms = Math.round(Math.max(0, endSec - startSec) * 1000);
+      setStatusNotice(
+        mode === 'roomtone'
+          ? `Tramo (${ms} ms) reemplazado por Room Tone natural (crossfade 15 ms).`
+          : `Golpe atenuado a -48 dB (${ms} ms, crossfade Hann 15 ms).`,
+      );
+    },
+    [originalBuffer],
+  );
 
   const overlapRanges = useMemo(() => computeOverlapBlockRangesSec(points), [points]);
   const overlapBlockCount = useMemo(() => {
@@ -1553,6 +1679,9 @@ export default function App() {
                     nodeSizeScale={nodeSizeScale}
                     brushRadiusPx={brushRadiusPx}
                     hideBottomDock
+                    audioBuffer={
+                      abMode === 'original' ? originalBuffer : cleanedBuffer || originalBuffer
+                    }
                   />
 
                   {/* Compact Collapsible Floating Monitor de Escena (Max 280px) */}
@@ -1721,6 +1850,7 @@ export default function App() {
               onDownloadSpeakerWav={handleDownloadSpeakerWav}
               onAddSpeaker={handleAddSpeaker}
               onSelectPoints={setSelectedPointIds}
+              onAttenuateTimeRange={handleAttenuateTimeRange}
             />
           </div>
         )}

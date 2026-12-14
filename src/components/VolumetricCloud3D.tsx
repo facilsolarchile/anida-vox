@@ -34,6 +34,7 @@ interface VolumetricCloud3DProps {
   nodeSizeScale?: number;
   brushRadiusPx?: number;
   hideBottomDock?: boolean;
+  audioBuffer?: AudioBuffer | null;
 }
 
 const SPHERE_RADIUS = 4.25;
@@ -128,9 +129,12 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   nodeSizeScale: externalNodeSize,
   brushRadiusPx: externalBrushRadius,
   hideBottomDock = false,
+  audioBuffer = null,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const vectorCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [phaseCorrelation, setPhaseCorrelation] = useState(1);
 
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [reassignTarget, setReassignTarget] = useState<string>(speakers[0]?.id || '');
@@ -197,6 +201,127 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     particleSystem: THREE.Points;
     playheadRing: THREE.Mesh;
   } | null>(null);
+
+  // Real-time 3D Vectorscope & Stereo/Binaural Phase Correlation Meter (-1 .. +1)
+  useEffect(() => {
+    const canvas = vectorCanvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = 178;
+    const h = 112;
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#090c0f';
+    ctx.fillRect(0, 0, w, h);
+
+    const cx = w * 0.5;
+    const cy = h * 0.54;
+    const rad = Math.min(w, h) * 0.42;
+
+    // 3D tilted goniometer ring & M/S + L/R axes
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rad, rad * 0.62, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(200, 166, 66, 0.14)';
+    ctx.beginPath();
+    // Vertical Mid axis
+    ctx.moveTo(cx, cy - rad * 0.92);
+    ctx.lineTo(cx, cy + rad * 0.85);
+    // Horizontal Side axis
+    ctx.moveTo(cx - rad * 1.08, cy);
+    ctx.lineTo(cx + rad * 1.08, cy);
+    // Diagonal L & R axes
+    ctx.moveTo(cx - rad * 0.72, cy - rad * 0.58);
+    ctx.lineTo(cx + rad * 0.72, cy + rad * 0.58);
+    ctx.moveTo(cx + rad * 0.72, cy - rad * 0.58);
+    ctx.lineTo(cx - rad * 0.72, cy + rad * 0.58);
+    ctx.stroke();
+
+    ctx.font = '9px "JetBrains Mono", monospace';
+    ctx.fillStyle = 'rgba(164, 176, 190, 0.75)';
+    ctx.fillText('M', cx - 3, 10);
+    ctx.fillText('L', cx - rad * 0.86, cy - rad * 0.52);
+    ctx.fillText('R', cx + rad * 0.78, cy - rad * 0.52);
+
+    if (!audioBuffer || audioBuffer.length < 32) {
+      setPhaseCorrelation(1);
+      ctx.restore();
+      return;
+    }
+
+    const ch0 = audioBuffer.getChannelData(0);
+    const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0;
+    const sr = audioBuffer.sampleRate;
+    const winSamples = Math.min(1024, ch0.length);
+    const centerSample = Math.floor(Math.max(0, currentTime) * sr);
+    const startIdx = Math.max(1, Math.min(ch0.length - winSamples, centerSample));
+
+    let sumLR = 0;
+    let sumLL = 0;
+    let sumRR = 0;
+    let peak = 0;
+
+    for (let i = 0; i < winSamples; i++) {
+      const l = ch0[startIdx + i];
+      const r = ch1[startIdx + i];
+      sumLR += l * r;
+      sumLL += l * l;
+      sumRR += r * r;
+      const a = Math.max(Math.abs(l), Math.abs(r));
+      if (a > peak) peak = a;
+    }
+
+    const denom = Math.sqrt(sumLL * sumRR);
+    const corr = denom > 1e-8 ? Math.max(-1, Math.min(1, sumLR / denom)) : 1;
+    setPhaseCorrelation((prev) => (Math.abs(prev - corr) > 0.01 ? corr : prev));
+
+    if (peak > 1e-4) {
+      const normScale = (rad * 0.92) / Math.max(0.12, Math.min(1.0, peak * 1.15));
+      const yaw = 0.28;
+      const pitch = 0.36;
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+      const cosP = Math.cos(pitch);
+      const sinP = Math.sin(pitch);
+
+      for (let i = 0; i < winSamples; i += 2) {
+        const idx = startIdx + i;
+        const l = ch0[idx];
+        const r = ch1[idx];
+        const prevL = ch0[idx - 1];
+        const prevR = ch1[idx - 1];
+
+        const m = (l + r) * 0.7071;
+        const s = (l - r) * 0.7071;
+        // Z depth axis: inter-channel phase derivative / stereo transient energy
+        const z = ((l - prevL) - (r - prevR)) * 0.85;
+
+        const rotX = s * cosY + z * sinY;
+        const rotZ = z * cosY - s * sinY;
+        const px = cx + rotX * normScale;
+        const py = cy - (m * cosP - rotZ * sinP) * normScale;
+
+        const inPhase = l * r >= 0;
+        const depthAlpha = Math.max(0.22, Math.min(0.9, 0.52 + rotZ * 1.4));
+        ctx.fillStyle = inPhase
+          ? `rgba(245, 223, 160, ${depthAlpha.toFixed(2)})`
+          : `rgba(248, 113, 113, ${depthAlpha.toFixed(2)})`;
+        ctx.fillRect(px - 0.8, py - 0.8, 1.7, 1.7);
+      }
+    }
+
+    ctx.restore();
+  }, [audioBuffer, currentTime, isPlaying]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -890,6 +1015,60 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
           <RotateCcw className="w-3.5 h-3.5 text-[#c8a642]" />
           <span>Centrar</span>
         </button>
+      </div>
+
+      {/* Discrete Real-Time 3D Vectorscope (Stereo / HRTF Binaural Phase Goniometer) */}
+      <div
+        className={`absolute right-3 z-10 w-[198px] rounded-xl bg-[#0c0f12]/90 border border-white/10 p-2.5 pointer-events-none select-none ${
+          hideBottomDock ? 'bottom-3' : 'bottom-14'
+        }`}
+      >
+        <div className="flex items-center justify-between text-[10px] mb-1.5">
+          <span className="font-semibold text-[#e8ecf1] tracking-wide">Vectorscopio 3D</span>
+          <span
+            className={`font-mono font-bold tabular-nums ${
+              phaseCorrelation < 0
+                ? 'text-rose-400'
+                : phaseCorrelation < 0.25
+                  ? 'text-[#f5dfa0]'
+                  : 'text-emerald-300'
+            }`}
+          >
+            {phaseCorrelation >= 0 ? `+${phaseCorrelation.toFixed(2)}` : phaseCorrelation.toFixed(2)}
+          </span>
+        </div>
+
+        <canvas
+          ref={vectorCanvasRef}
+          width={178}
+          height={112}
+          className="w-[178px] h-[112px] block rounded-lg bg-[#090c0f] border border-white/[0.06]"
+        />
+
+        {/* Phase Correlation Bar [-1 .. 0 .. +1] */}
+        <div className="mt-1.5">
+          <div className="relative h-1.5 rounded-full bg-[#151a20] border border-white/[0.06] overflow-hidden">
+            <div className="absolute left-1/2 top-0 bottom-0 w-px bg-white/25" />
+            <div
+              className={`absolute top-0 bottom-0 transition-all duration-75 ${
+                phaseCorrelation < 0 ? 'bg-rose-400' : 'bg-emerald-400'
+              }`}
+              style={
+                phaseCorrelation >= 0
+                  ? {left: '50%', width: `${Math.min(50, phaseCorrelation * 50)}%`}
+                  : {
+                      left: `${Math.max(0, 50 + phaseCorrelation * 50)}%`,
+                      width: `${Math.min(50, -phaseCorrelation * 50)}%`,
+                    }
+              }
+            />
+          </div>
+          <div className="flex justify-between font-mono text-[9px] text-[#7c8795] mt-0.5 tabular-nums">
+            <span>-1</span>
+            <span>Fase 0</span>
+            <span>+1</span>
+          </div>
+        </div>
       </div>
 
       {webglLost && (

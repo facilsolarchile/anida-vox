@@ -2093,12 +2093,50 @@ function applyStudioPresenceToChannels(
 function buildDeReverbAndWindPreChannels(
   channels: Float32Array[],
   cleanup: CleanupSettings,
+  sr = 48000,
 ): Float32Array[] {
+  const dt = 1 / Math.max(8000, sr);
+  const hp60Alpha = 1 / (1 + 2 * Math.PI * 60 * dt);
+  const lp280Alpha = (2 * Math.PI * 280 * dt) / (1 + 2 * Math.PI * 280 * dt);
+  const fastCoeff = Math.exp(-1 / Math.max(1, 0.004 * sr));
+  const slowCoeff = Math.exp(-1 / Math.max(1, 0.14 * sr));
+  const attAttack = Math.exp(-1 / Math.max(1, 0.0015 * sr));
+  const attRelease = Math.exp(-1 / Math.max(1, 0.055 * sr));
+  const floor24dB = 0.0631; // -24 dB attenuation on impulsive 60-280 Hz thumps
+
   return channels.map((src) => {
     const dst = new Float32Array(src.length);
     let envFollower = 0;
+
+    // 60-280 Hz impulsive boom/thump transient detector state
+    let hpPrevIn = 0;
+    let hpPrevOut = 0;
+    let lpState = 0;
+    let fastEnv = 0;
+    let slowEnv = 0;
+    let thumpGain = 1.0;
+
     for (let i = 0; i < src.length; i++) {
       let sample = src[i];
+
+      if (cleanup.boomThump) {
+        hpPrevOut = hp60Alpha * (hpPrevOut + sample - hpPrevIn);
+        hpPrevIn = sample;
+        lpState += lp280Alpha * (hpPrevOut - lpState);
+        const absBand = Math.abs(lpState);
+        fastEnv = fastEnv * fastCoeff + absBand * (1 - fastCoeff);
+        slowEnv = slowEnv * slowCoeff + absBand * (1 - slowCoeff);
+
+        const isImpulsiveThump = fastEnv > Math.max(0.028, slowEnv * 2.5);
+        const targetGain = isImpulsiveThump ? floor24dB : 1.0;
+        if (targetGain < thumpGain) {
+          thumpGain = thumpGain * attAttack + targetGain * (1 - attAttack);
+        } else {
+          thumpGain = thumpGain * attRelease + targetGain * (1 - attRelease);
+        }
+        sample -= (1 - thumpGain) * lpState;
+      }
+
       if (cleanup.deReverb) {
         const abs = Math.abs(sample);
         envFollower = abs > envFollower ? abs : envFollower * 0.9965 + abs * 0.0035;
@@ -2113,6 +2151,73 @@ function buildDeReverbAndWindPreChannels(
     }
     return dst;
   });
+}
+
+/**
+ * Manually attenuates/silences or fills with sampled Room Tone a selected timeline interval [startSec, endSec]
+ * using a click-free 15 ms raised-cosine Hann crossfade.
+ */
+export function attenuateBufferRangeWithCrossfade(
+  sourceBuffer: AudioBuffer,
+  startSec: number,
+  endSec: number,
+  mode: 'silence' | 'roomtone' = 'silence',
+  crossfadeMs = 15,
+): AudioBuffer {
+  const sr = sourceBuffer.sampleRate;
+  const len = sourceBuffer.length;
+  const numChannels = sourceBuffer.numberOfChannels;
+  const out = new AudioBuffer({length: len, numberOfChannels: numChannels, sampleRate: sr});
+
+  const sIdx = Math.max(0, Math.min(len - 1, Math.floor(Math.min(startSec, endSec) * sr)));
+  const eIdx = Math.max(sIdx + 1, Math.min(len, Math.ceil(Math.max(startSec, endSec) * sr)));
+  const fadeSamples = Math.max(1, Math.round((crossfadeMs / 1000) * sr));
+  const targetFloor = mode === 'silence' ? 0.004 : 0.0; // -48 dB subtle floor or pure Room Tone mix
+
+  // Find quietest 120 ms slice in the audio for natural Room Tone fill
+  let roomStart = 0;
+  const roomLen = Math.min(len, Math.max(512, Math.round(sr * 0.12)));
+  if (mode === 'roomtone' && len > roomLen) {
+    const ch0 = sourceBuffer.getChannelData(0);
+    let minRms = Infinity;
+    const hop = Math.max(256, Math.floor(sr * 0.06));
+    for (let pos = 0; pos + roomLen <= len; pos += hop) {
+      if (pos + roomLen > sIdx && pos < eIdx) continue;
+      let sq = 0;
+      for (let i = 0; i < roomLen; i += 4) {
+        const v = ch0[pos + i];
+        sq += v * v;
+      }
+      const rms = sq / (roomLen / 4);
+      if (rms < minRms && rms > 1e-10) {
+        minRms = rms;
+        roomStart = pos;
+      }
+    }
+  }
+
+  for (let ch = 0; ch < numChannels; ch++) {
+    const src = sourceBuffer.getChannelData(ch);
+    const dst = out.getChannelData(ch);
+    dst.set(src);
+
+    for (let i = sIdx; i < eIdx; i++) {
+      let wetWeight = 1;
+      if (i - sIdx < fadeSamples) {
+        const t = (i - sIdx) / fadeSamples;
+        wetWeight = 0.5 * (1 - Math.cos(Math.PI * t));
+      } else if (eIdx - i <= fadeSamples) {
+        const t = (eIdx - i) / fadeSamples;
+        wetWeight = 0.5 * (1 - Math.cos(Math.PI * t));
+      }
+      const dryWeight = 1 - wetWeight;
+      const roomSample =
+        mode === 'roomtone' ? src[roomStart + ((i - sIdx) % roomLen)] * 0.75 : src[i] * targetFloor;
+      dst[i] = src[i] * dryWeight + roomSample * wetWeight;
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -2190,12 +2295,15 @@ export async function renderCleanedAudioBuffer(
   let head: AudioNode = busEntry;
 
   if (cleanup.boomThump) {
-    const hpf = offline.createBiquadFilter();
-    hpf.type = 'highpass';
-    hpf.frequency.value = 118;
-    hpf.Q.value = 0.9;
-    head.connect(hpf);
-    head = hpf;
+    // 4th-order Butterworth High-Pass Filter @ 115 Hz (-24 dB/oct cascade)
+    for (const qVal of [0.5411961, 1.306563]) {
+      const hpf = offline.createBiquadFilter();
+      hpf.type = 'highpass';
+      hpf.frequency.value = 115;
+      hpf.Q.value = qVal;
+      head.connect(hpf);
+      head = hpf;
+    }
   }
 
   if (cleanup.windPop) {
@@ -2292,7 +2400,7 @@ export async function renderCleanedAudioBuffer(
           sp.id,
         );
       }
-      spChannels = buildDeReverbAndWindPreChannels(spChannels, cleanup);
+      spChannels = buildDeReverbAndWindPreChannels(spChannels, cleanup, srcSr);
 
       if (sp.binaural?.enabled) {
         const monoSp = new Float32Array(spChannels[0].length);
@@ -2375,7 +2483,7 @@ export async function renderCleanedAudioBuffer(
       );
     }
 
-    const preCleaned = buildDeReverbAndWindPreChannels(separatedChannels, cleanup);
+    const preCleaned = buildDeReverbAndWindPreChannels(separatedChannels, cleanup, srcSr);
     const resampledPre =
       targetSr === srcSr
         ? preCleaned

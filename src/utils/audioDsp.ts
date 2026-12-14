@@ -15,6 +15,7 @@ import {BinauralPosition, LoudnessMetrics, LufsPreset, StemTrack} from '../types
 export type {NeuralSlotKey, NeuralTelemetrySnapshot} from '../audio/onnxNeuralEngine';
 export type {AutoImportAnalysisResult} from '../audio/separationEngine';
 export {
+  attenuateBufferRangeWithCrossfade,
   autoAnalyzeImportedAudio,
   binauralSphericalToCartesian,
   computeGainReductionTelemetry,
