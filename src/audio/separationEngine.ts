@@ -905,6 +905,7 @@ export function extractAudioPoints3D(
 export async function extractAudioPoints3DWithNeural(
   buffer: AudioBuffer,
   speakers: SpeakerCharacter[],
+  environment: EnvironmentType = 'Estudio / Set',
 ): Promise<AudioPoint3D[]> {
   const sr = buffer.sampleRate;
   const len = buffer.length;
@@ -915,7 +916,10 @@ export async function extractAudioPoints3DWithNeural(
     mono[i] = 0.5 * (chL[i] + chR[i]);
   }
 
-  const denoiseRes = await runNeuralDenoise(mono, sr);
+  const runDenoise = environment !== 'Estudio / Set';
+  const denoiseRes = runDenoise
+    ? await runNeuralDenoise(mono, sr)
+    : {cleaned: mono, usedNeural: false};
   const analysisMono = denoiseRes.usedNeural ? denoiseRes.cleaned : mono;
   const vadRes = await runNeuralVad(analysisMono, sr);
 
@@ -2262,7 +2266,8 @@ export async function renderCleanedAudioBuffer(
 
   // 1. Optional ONNX Neural Denoise (/api/media/denoise.onnx) when enabled & not skipped during instant render
   let workingBuffer = sourceBuffer;
-  if (!options?.skipNeuralDenoise && (cleanup.deReverb || cleanup.windPop || cleanup.electricalHum)) {
+  const runDenoise = environment !== 'Estudio / Set' || cleanup.deReverb || cleanup.windPop || cleanup.electricalHum;
+  if (!options?.skipNeuralDenoise && runDenoise) {
     const denoiseRes = await runNeuralDenoise(mono, srcSr);
     if (denoiseRes.usedNeural) {
       const tempCtx = new OfflineAudioContext(

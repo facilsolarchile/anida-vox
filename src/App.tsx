@@ -213,7 +213,7 @@ export default function App() {
     setUndoStack([]);
     setSelectedPointIds(new Set());
 
-    extractAudioPoints3DWithNeural(originalBuffer, speakers).then((neuralPts) => {
+    extractAudioPoints3DWithNeural(originalBuffer, speakers, environment).then((neuralPts) => {
       if (!cancelled && neuralPts.length > 0) {
         setPoints(neuralPts);
       }

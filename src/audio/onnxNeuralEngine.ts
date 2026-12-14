@@ -16,11 +16,88 @@ export const ONNX_EXECUTION_OPTIONS = {
 };
 
 /**
- * Yields control back to the browser event loop so Chrome paints progress bars,
- * handles clicks, and animates the 3DX sphere smoothly during WASM execution.
+ * Yields control back to the browser event loop with 60ms pause so Chrome paints
+ * progress bars, handles clicks, and animates the 3DX sphere smoothly during WASM execution.
  */
 export function yieldToUi(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+  return new Promise((resolve) => setTimeout(resolve, 60));
+}
+
+let sharedOnnxWorker: Worker | null = null;
+const workerPromises = new Map<string, {resolve: (res: any) => void; reject: (err: any) => void}>();
+let workerReqSeq = 0;
+
+function getSharedOnnxWorker(): Worker | null {
+  if (typeof window === 'undefined') return null;
+  if (!sharedOnnxWorker) {
+    try {
+      sharedOnnxWorker = new Worker(new URL('./onnx.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      sharedOnnxWorker.onmessage = (e) => {
+        const {id, ok, outputs, error} = e.data;
+        const req = workerPromises.get(id);
+        if (req) {
+          workerPromises.delete(id);
+          if (ok) req.resolve(outputs);
+          else req.reject(new Error(error || 'Worker execution failed'));
+        }
+      };
+      sharedOnnxWorker.onerror = () => {
+        sharedOnnxWorker = null;
+      };
+    } catch {
+      sharedOnnxWorker = null;
+    }
+  }
+  return sharedOnnxWorker;
+}
+
+async function runWorkerInference(
+  slot: NeuralSlotKey,
+  r2Url: string,
+  inputData: Float32Array,
+  shape: readonly number[],
+): Promise<Record<string, {data: Float32Array; dims: readonly number[]}> | null> {
+  const worker = getSharedOnnxWorker();
+  if (!worker) return null;
+
+  const id = `w_req_${++workerReqSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      workerPromises.delete(id);
+      reject(new Error('Worker timeout'));
+    }, 60000);
+
+    workerPromises.set(id, {
+      resolve: (res) => {
+        window.clearTimeout(timer);
+        resolve(res);
+      },
+      reject: (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    });
+
+    try {
+      worker.postMessage(
+        {
+          id,
+          type: 'run',
+          slot,
+          r2Url,
+          inputData,
+          shape,
+        },
+        [inputData.buffer],
+      );
+    } catch (err) {
+      workerPromises.delete(id);
+      window.clearTimeout(timer);
+      reject(err);
+    }
+  });
 }
 
 export type NeuralSlotKey = 'speech_sep' | 'denoise' | 'vad' | 'music_sep';
@@ -873,13 +950,38 @@ export async function runNeuralSpeechSeparationRaw(
       const blockData = new Float32Array(BLOCK_SAMPLES);
       blockData.set(mono16k.subarray(range.start, range.start + range.validLen));
 
-      const feeds: Record<string, OrtTensor> = {
-        [inputName]: new ort.Tensor('float32', blockData, [1, BLOCK_SAMPLES]),
-      };
-      const results = await session.run(feeds);
+       let results: Record<string, {data: Float32Array; dims: readonly number[]}> | null = null;
+      try {
+        results = await runWorkerInference(
+          'speech_sep',
+          telemetryState.slots.speech_sep.r2Url,
+          blockData,
+          [1, BLOCK_SAMPLES],
+        );
+      } catch {
+        results = null;
+      }
+
+      let evaluatedResults: Record<string, {data: Float32Array; dims: readonly number[]}>;
+      if (results) {
+        evaluatedResults = results;
+      } else {
+        const feeds: Record<string, OrtTensor> = {
+          [inputName]: new ort.Tensor('float32', blockData, [1, BLOCK_SAMPLES]),
+        };
+        const mainRes = await session.run(feeds);
+        await yieldToUi();
+        evaluatedResults = {};
+        for (const k of Object.keys(mainRes)) {
+          evaluatedResults[k] = {
+            data: new Float32Array(mainRes[k].data as Float32Array),
+            dims: mainRes[k].dims,
+          };
+        }
+      }
       await yieldToUi();
 
-      const outKeys = session.outputNames.length > 0 ? session.outputNames : Object.keys(results);
+      const outKeys = session.outputNames.length > 0 ? session.outputNames : Object.keys(evaluatedResults);
 
       const ch0 = new Float32Array(BLOCK_SAMPLES);
       const ch1 = new Float32Array(BLOCK_SAMPLES);
@@ -893,13 +995,13 @@ export async function runNeuralSpeechSeparationRaw(
         outKeys.find((k) => /^(spk|s)_?1$/i.test(k)) ||
         outKeys[1];
 
-      if (src0Key && src1Key && src0Key !== src1Key && results[src0Key] && results[src1Key]) {
-        const d0 = results[src0Key].data as Float32Array;
-        const d1 = results[src1Key].data as Float32Array;
+      if (src0Key && src1Key && src0Key !== src1Key && evaluatedResults[src0Key] && evaluatedResults[src1Key]) {
+        const d0 = evaluatedResults[src0Key].data as Float32Array;
+        const d1 = evaluatedResults[src1Key].data as Float32Array;
         ch0.set(d0.subarray(0, Math.min(BLOCK_SAMPLES, d0.length)));
         ch1.set(d1.subarray(0, Math.min(BLOCK_SAMPLES, d1.length)));
       } else if (outKeys.length >= 1) {
-        const outTensor = results[src0Key || outKeys[0]];
+        const outTensor = evaluatedResults[src0Key || outKeys[0]];
         const data = outTensor.data as Float32Array;
         const dims = outTensor.dims;
         if ((dims.length === 3 && dims[1] === 2) || (dims.length === 2 && dims[0] === 2)) {
