@@ -5,7 +5,10 @@ import {
   audioBufferToWavBlob,
   createDemoMusicMixBuffer,
   getAudioContext,
+  getNeuralTelemetrySnapshot,
+  NeuralTelemetrySnapshot,
   separateMusicStems,
+  subscribeNeuralTelemetry,
   triggerBlobDownload,
 } from '../utils/audioDsp';
 import {StemStage3D} from './StemStage3D';
@@ -23,6 +26,9 @@ export const StemSeparatorView: React.FC<StemSeparatorViewProps> = ({
   const [processing, setProcessing] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [sourceLabel, setSourceLabel] = useState('');
+  const [neuralTelemetry, setNeuralTelemetry] = useState<NeuralTelemetrySnapshot>(() =>
+    getNeuralTelemetrySnapshot(),
+  );
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const nodesRef = useRef<Array<{src: AudioBufferSourceNode; gain: GainNode}>>([]);
@@ -42,11 +48,15 @@ export const StemSeparatorView: React.FC<StemSeparatorViewProps> = ({
   };
 
   useEffect(() => {
+    const unsub = subscribeNeuralTelemetry(setNeuralTelemetry);
     return () => {
+      unsub();
       stopPlayback();
       audioCtxRef.current?.close().catch(() => {});
     };
   }, []);
+
+  const musicSlot = neuralTelemetry.slots.music_sep;
 
   const runSeparation = async (buf: AudioBuffer, label: string) => {
     stopPlayback();
@@ -138,8 +148,15 @@ export const StemSeparatorView: React.FC<StemSeparatorViewProps> = ({
             Separador Musical 3D (4 Stems)
           </h2>
           <p className="text-xs text-[#8f9baa] mt-0.5">
-            Descompone música mezclada en Voz Principal, Percusión, Bajo e Instrumental con
-            control espacial.
+            Descompone música mezclada en Voz Principal / Coros (diferencia de fase), Percusión,
+            Bajo e Instrumental. Motor:{' '}
+            <span className="font-mono text-[#c8a642]">
+              {musicSlot.status === 'local'
+                ? `UVR-MDX-NET Local (${musicSlot.fileName || '.onnx'})`
+                : musicSlot.status === 'active'
+                  ? 'UVR-MDX-NET-Inst_HQ_5 (R2 WASM)'
+                  : 'DSP Mid/Side + Transientes (Respaldo)'}
+            </span>
             {sourceLabel ? ` · Fuente activa: ${sourceLabel}` : ''}
           </p>
         </div>

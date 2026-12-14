@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  Cpu,
   Download,
   ExternalLink,
   Film,
@@ -13,12 +14,13 @@ import {
   Sliders,
   Sparkles,
   Square,
-  Wand2,
+  Upload,
 } from 'lucide-react';
 import {AdminModal} from './components/AdminModal';
 import {ManualModal} from './components/ManualModal';
 import {SpeakersPanel} from './components/SpeakersPanel';
 import {StemSeparatorView} from './components/StemSeparatorView';
+import {SurgicalTimeline} from './components/SurgicalTimeline';
 import {ToolsSuiteView} from './components/ToolsSuiteView';
 import {VolumetricCloud3D} from './components/VolumetricCloud3D';
 import {WelcomeModal} from './components/WelcomeModal';
@@ -48,9 +50,17 @@ import {
   createDemoMultispeakerBuffer,
   decodeMediaFileToAudioBuffer,
   extractAudioPoints3D,
+  extractAudioPoints3DWithNeural,
   getAudioContext,
+  getNeuralTelemetrySnapshot,
+  loadLocalOnnxModel,
+  NeuralSlotKey,
+  NeuralTelemetrySnapshot,
+  probeR2NeuralModels,
   renderCleanedAudioBuffer,
+  renderIsolatedSpeakerBuffer,
   SPEAKER_PALETTE,
+  subscribeNeuralTelemetry,
   triggerBlobDownload,
 } from './utils/audioDsp';
 import {ManualKind} from './utils/pdfManual';
@@ -64,6 +74,9 @@ const INITIAL_SPEAKERS: SpeakerCharacter[] = [
     muted: false,
     solo: false,
     gain: 1.0,
+    vocalSelectivity: 55,
+    otherTurnAttenuationDb: -48,
+    releaseMs: 50,
     voicePrint: null,
   },
   {
@@ -73,6 +86,9 @@ const INITIAL_SPEAKERS: SpeakerCharacter[] = [
     muted: false,
     solo: false,
     gain: 1.0,
+    vocalSelectivity: 55,
+    otherTurnAttenuationDb: -48,
+    releaseMs: 50,
     voicePrint: null,
   },
   {
@@ -82,6 +98,9 @@ const INITIAL_SPEAKERS: SpeakerCharacter[] = [
     muted: false,
     solo: false,
     gain: 1.0,
+    vocalSelectivity: 55,
+    otherTurnAttenuationDb: -48,
+    releaseMs: 50,
     voicePrint: null,
   },
 ];
@@ -139,12 +158,24 @@ export default function App() {
   const [undoStack, setUndoStack] = useState<AudioPoint3D[][]>([]);
   const [selectedPointIds, setSelectedPointIds] = useState<Set<number>>(new Set());
   const [selectedSpeakerId, setSelectedSpeakerId] = useState<string | null>(null);
+  const [exportingSpeakerId, setExportingSpeakerId] = useState<string | null>(null);
   const [toolMode, setToolMode] = useState<ToolMode3D>('orbit');
   const [lifetimeSeconds, setLifetimeSeconds] = useState(2.2);
 
-  // Fetch dynamic ANIDA Web & ANIDA 360 URLs on mount
+  // Neural ONNX R2 / Local WASM Engine Telemetry
+  const [neuralTelemetry, setNeuralTelemetry] = useState<NeuralTelemetrySnapshot>(() =>
+    getNeuralTelemetrySnapshot(),
+  );
+  const [onnxLoaderOpen, setOnnxLoaderOpen] = useState(false);
+  const [onnxTargetSlot, setOnnxTargetSlot] = useState<NeuralSlotKey>('speech_sep');
+  const [onnxLoadingLocal, setOnnxLoadingLocal] = useState(false);
+
+  // Fetch dynamic ANIDA Web & ANIDA 360 URLs + probe ONNX R2 models on mount
   useEffect(() => {
     fetchEcosystemConfig().then(setEcosystemConfig);
+    const unsubscribe = subscribeNeuralTelemetry(setNeuralTelemetry);
+    probeR2NeuralModels();
+    return unsubscribe;
   }, []);
 
   // Re-extract 3D points whenever originalBuffer or speaker voiceprints change
@@ -156,19 +187,36 @@ export default function App() {
     [speakers],
   );
 
+  const neuralAnalysisVersion = `${neuralTelemetry.slots.denoise.status}:${neuralTelemetry.slots.denoise.fileName || ''}|${neuralTelemetry.slots.vad.status}:${neuralTelemetry.slots.vad.fileName || ''}`;
+
   useEffect(() => {
     if (!originalBuffer) {
       setPoints([]);
       return;
     }
-    const extracted = extractAudioPoints3D(originalBuffer, speakers);
-    setPoints(extracted);
+    let cancelled = false;
+    // Instant sync extraction so 3D stage paints immediately
+    const syncExtracted = extractAudioPoints3D(originalBuffer, speakers);
+    setPoints(syncExtracted);
     setUndoStack([]);
     setSelectedPointIds(new Set());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [originalBuffer, voicePrintSignature]);
 
-  // Re-render cleaned Web Audio DSP buffer when cleanup/environment/points/speakers change
+    // Upgrade with ONNX Denoise + Silero VAD if available in R2 or loaded locally
+    extractAudioPoints3DWithNeural(originalBuffer, speakers).then((neuralPts) => {
+      if (!cancelled && neuralPts.length > 0) {
+        setPoints(neuralPts);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [originalBuffer, voicePrintSignature, neuralAnalysisVersion]);
+
+  const neuralSpeechVersion = `${neuralTelemetry.slots.speech_sep.status}:${neuralTelemetry.slots.speech_sep.fileName || ''}|${neuralTelemetry.slots.denoise.status}:${neuralTelemetry.slots.denoise.fileName || ''}`;
+
+  // Re-render cleaned Web Audio DSP / Neural buffer (debounced 120ms for smooth slider interaction)
   useEffect(() => {
     if (!originalBuffer) {
       setCleanedBuffer(null);
@@ -176,17 +224,20 @@ export default function App() {
     }
     let cancelled = false;
     setProcessingDsp(true);
-    renderCleanedAudioBuffer(originalBuffer, environment, cleanup, points, speakers)
-      .then((buf) => {
-        if (!cancelled) setCleanedBuffer(buf);
-      })
-      .finally(() => {
-        if (!cancelled) setProcessingDsp(false);
-      });
+    const timer = window.setTimeout(() => {
+      renderCleanedAudioBuffer(originalBuffer, environment, cleanup, points, speakers)
+        .then((buf) => {
+          if (!cancelled) setCleanedBuffer(buf);
+        })
+        .finally(() => {
+          if (!cancelled) setProcessingDsp(false);
+        });
+    }, 120);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [originalBuffer, environment, cleanup, points, speakers]);
+  }, [originalBuffer, environment, cleanup, points, speakers, neuralSpeechVersion]);
 
   // Playback Transport Control
   const stopAudioEngine = useCallback(() => {
@@ -303,13 +354,13 @@ export default function App() {
     [abMode, cleanedBuffer, monitorMode, originalBuffer, stopAudioEngine],
   );
 
-  // Hot-swap audio when A/B mode or Monitor Mode toggles while playing
+  // Hot-swap audio when A/B mode, Monitor Mode, or newly isolated cleanedBuffer updates while playing
   useEffect(() => {
     if (isPlaying) {
       startPlaybackFrom(currentTime);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [abMode, monitorMode]);
+  }, [abMode, monitorMode, cleanedBuffer]);
 
   useEffect(() => {
     return () => {
@@ -382,6 +433,9 @@ export default function App() {
       muted: false,
       solo: false,
       gain: 1.0,
+      vocalSelectivity: 55,
+      otherTurnAttenuationDb: -48,
+      releaseMs: 50,
       voicePrint: null,
     };
     setSpeakers((prev) => [...prev, next]);
@@ -510,9 +564,49 @@ export default function App() {
     setStatusNotice('Proyecto limpio exportado en WAV 16-bit y registrado en bitácora.');
   };
 
+  const handleDownloadSpeakerWav = async (speakerId: string) => {
+    if (!originalBuffer) return;
+    const sp = speakers.find((s) => s.id === speakerId);
+    if (!sp) return;
+    setExportingSpeakerId(speakerId);
+    setStatusNotice(`Aislando a ${sp.name} con máscara espectral STFT...`);
+    try {
+      const isolatedBuf = await renderIsolatedSpeakerBuffer(
+        originalBuffer,
+        speakerId,
+        environment,
+        cleanup,
+        points,
+        speakers,
+      );
+      const blob = audioBufferToWavBlob(isolatedBuf);
+      const safeName = sp.name.replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '_');
+      triggerBlobDownload(blob, `${projectTitle.replace(/\s+/g, '_')}_${safeName}_Aislado.wav`);
+      logMetric(`Aislamiento WAV (${sp.name})`, isolatedBuf.duration);
+      setStatusNotice(`Pista aislada de ${sp.name} descargada en WAV.`);
+    } finally {
+      setExportingSpeakerId(null);
+    }
+  };
+
   const handleSaveSession = () => {
     logMetric('Sesión Guardada 3DX', originalBuffer?.duration || 0);
     setStatusNotice('Sesión registrada en la bitácora académica ANIDA.');
+  };
+
+  const handleUploadLocalOnnx = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setOnnxLoadingLocal(true);
+    setStatusNotice(`Cargando ${file.name} en runtime ONNX WASM...`);
+    try {
+      const res = await loadLocalOnnxModel(onnxTargetSlot, file);
+      setStatusNotice(res.message);
+      if (res.ok) setOnnxLoaderOpen(false);
+    } finally {
+      setOnnxLoadingLocal(false);
+    }
   };
 
   // Hidden Admin Trigger (Triple Click OR 3s press-and-hold on Logo)
@@ -542,10 +636,6 @@ export default function App() {
   };
 
   const duration = originalBuffer?.duration || 0;
-  const speakerColorMap = useMemo(
-    () => new Map(speakers.map((s) => [s.id, s.color])),
-    [speakers],
-  );
 
   return (
     <div className="min-h-screen bg-[#0c0f12] text-[#e8ecf1] flex flex-col">
@@ -790,7 +880,7 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto p-6 space-y-5">
-        {/* Contextual User & Status Strip (clean unboxed metadata) */}
+        {/* Contextual User, ONNX Neural Telemetry & Export Strip */}
         <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-[#8f9baa]">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[#e8ecf1] font-medium">
@@ -808,6 +898,53 @@ export default function App() {
                 <span className="font-mono text-[#cfd8e3]">{mediaFileName}</span>
               </>
             )}
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#cfd8e3]">
+              <Cpu className="w-3.5 h-3.5 text-[#c8a642]" />
+              <span>ONNX WASM:</span>
+              {(['speech_sep', 'denoise', 'vad', 'music_sep'] as NeuralSlotKey[]).map((key) => {
+                const slot = neuralTelemetry.slots[key];
+                const isNeural = slot.status === 'active' || slot.status === 'local';
+                const isLoading = slot.status === 'loading';
+                return (
+                  <span
+                    key={key}
+                    title={`${slot.modelName} (${slot.r2Url}) — ${slot.detail}`}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] ${
+                      slot.status === 'local'
+                        ? 'border-sky-400/40 bg-sky-400/10 text-sky-300'
+                        : isNeural
+                          ? 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300'
+                          : isLoading
+                            ? 'border-[#c8a642]/40 bg-[#c8a642]/10 text-[#f5dfa0]'
+                            : 'border-white/10 bg-white/[0.03] text-[#8f9baa]'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        slot.status === 'local'
+                          ? 'bg-sky-400'
+                          : isNeural
+                            ? 'bg-emerald-400'
+                            : isLoading
+                              ? 'bg-[#c8a642]'
+                              : 'bg-[#5c6672]'
+                      }`}
+                    />
+                    <span>{slot.label}</span>
+                    <span className="opacity-70">
+                      {slot.status === 'local'
+                        ? 'Local'
+                        : isNeural
+                          ? 'R2'
+                          : isLoading
+                            ? '...'
+                            : 'DSP'}
+                    </span>
+                  </span>
+                );
+              })}
+            </span>
             {processingDsp && (
               <>
                 <span aria-hidden="true">·</span>
@@ -822,7 +959,62 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="relative flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setOnnxLoaderOpen((prev) => !prev)}
+              className="px-3 py-1.5 rounded-lg bg-[#151a20] hover:bg-[#1e252e] border border-white/10 text-xs font-medium text-[#cfd8e3] flex items-center gap-1.5 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5 text-[#c8a642]" />
+              <span>Cargar Modelo ONNX Local</span>
+            </button>
+
+            {onnxLoaderOpen && (
+              <div className="absolute right-0 top-full mt-2 w-80 rounded-xl bg-[#151a20] border border-white/15 p-4 shadow-2xl z-40 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#f5dfa0]">
+                    Cargar Pesos .ONNX en Memoria WASM
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setOnnxLoaderOpen(false)}
+                    className="text-[11px] text-[#8f9baa] hover:text-white cursor-pointer"
+                  >
+                    Cerrar
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#8f9baa] leading-relaxed">
+                  Vincula un archivo <span className="font-mono text-[#cfd8e3]">.onnx</span> local
+                  al runtime <span className="font-mono text-[#cfd8e3]">wasm (1 hilo)</span> para
+                  probar modelos sin esperar descarga desde R2.
+                </p>
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] text-[#8f9baa]">Motor destino</label>
+                  <select
+                    value={onnxTargetSlot}
+                    onChange={(e) => setOnnxTargetSlot(e.target.value as NeuralSlotKey)}
+                    className="w-full rounded-lg bg-[#0c0f12] border border-white/15 px-2.5 py-1.5 text-xs text-[#e8ecf1] focus:outline-none focus:border-[#c8a642]"
+                  >
+                    <option value="speech_sep">SpeechSep · MossFormer2 (speech_sep.onnx)</option>
+                    <option value="denoise">Denoise · Ruido y Eco (denoise.onnx)</option>
+                    <option value="vad">VAD · Silero 16kHz (vad.onnx)</option>
+                    <option value="music_sep">MusicSep · UVR-MDX-NET (music_sep.onnx)</option>
+                  </select>
+                </div>
+                <label className="w-full py-2 px-3 rounded-lg bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{onnxLoadingLocal ? 'Inicializando WASM...' : 'Seleccionar archivo .onnx'}</span>
+                  <input
+                    type="file"
+                    accept=".onnx"
+                    disabled={onnxLoadingLocal}
+                    onChange={handleUploadLocalOnnx}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={handleSaveSession}
@@ -973,12 +1165,13 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Unlimited Characters & Sound Check */}
+              {/* Unlimited Characters, Isolation & Precision DSP Sliders */}
               <SpeakersPanel
                 speakers={speakers}
                 activeBuffer={originalBuffer}
                 currentTime={currentTime}
                 selectedSpeakerId={selectedSpeakerId}
+                exportingSpeakerId={exportingSpeakerId}
                 onAddSpeaker={handleAddSpeaker}
                 onRenameSpeaker={handleRenameSpeaker}
                 onReorderSpeaker={handleReorderSpeaker}
@@ -989,21 +1182,43 @@ export default function App() {
                   )
                 }
                 onToggleSolo={(id) =>
-                  setSpeakers((prev) =>
-                    prev.map((s) => (s.id === id ? {...s, solo: !s.solo} : s)),
-                  )
+                  setSpeakers((prev) => {
+                    const target = prev.find((s) => s.id === id);
+                    const nextSolo = !(target?.solo ?? false);
+                    return prev.map((s) => ({
+                      ...s,
+                      solo: s.id === id ? nextSolo : false,
+                      muted: s.id === id && nextSolo ? false : s.muted,
+                    }));
+                  })
                 }
                 onChangeGain={(id, gain) =>
                   setSpeakers((prev) =>
                     prev.map((s) => (s.id === id ? {...s, gain} : s)),
                   )
                 }
+                onChangeSelectivity={(id, vocalSelectivity) =>
+                  setSpeakers((prev) =>
+                    prev.map((s) => (s.id === id ? {...s, vocalSelectivity} : s)),
+                  )
+                }
+                onChangeAttenuationDb={(id, otherTurnAttenuationDb) =>
+                  setSpeakers((prev) =>
+                    prev.map((s) => (s.id === id ? {...s, otherTurnAttenuationDb} : s)),
+                  )
+                }
+                onChangeReleaseMs={(id, releaseMs) =>
+                  setSpeakers((prev) =>
+                    prev.map((s) => (s.id === id ? {...s, releaseMs} : s)),
+                  )
+                }
                 onSelectSpeakerColor={handleSelectSpeakerColor}
                 onUpdateVoicePrint={handleUpdateVoicePrint}
+                onDownloadSpeakerWav={handleDownloadSpeakerWav}
               />
             </div>
 
-            {/* Right Main 3D Stage & Color-Coded Timeline (8 cols) */}
+            {/* Right Main 3D Stage & Surgical Millisecond/Frame Timeline (8 cols) */}
             <div className="lg:col-span-8 space-y-4">
               <div className="h-[540px]">
                 <VolumetricCloud3D
@@ -1025,66 +1240,16 @@ export default function App() {
                 />
               </div>
 
-              {/* Interactive Color-Coded Speaker Timeline */}
-              <div className="rounded-xl bg-[#151a20] border border-white/[0.08] p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Wand2 className="w-4 h-4 text-[#c8a642]" />
-                    <h3 className="text-sm font-semibold text-[#e8ecf1]">
-                      Línea de Tiempo por Hablante (Clic para posicionar cabezal)
-                    </h3>
-                  </div>
-                  <span className="font-mono text-xs text-[#8f9baa] tabular-nums">
-                    {points.filter((p) => !p.erased).length} nodos activos · Ctrl+Z para deshacer
-                  </span>
-                </div>
-
-                <div
-                  role="slider"
-                  tabIndex={0}
-                  aria-label="Línea de tiempo de audio"
-                  aria-valuemin={0}
-                  aria-valuemax={duration || 100}
-                  aria-valuenow={currentTime}
-                  onClick={(e) => {
-                    if (!duration) return;
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                    handleSeek(pct * duration);
-                  }}
-                  className="relative h-16 rounded-lg bg-[#0c0f12] border border-white/[0.08] overflow-hidden cursor-pointer"
-                >
-                  {duration > 0 &&
-                    points.map((pt) => {
-                      if (pt.erased) return null;
-                      const leftPct = (pt.time / duration) * 100;
-                      const widthPct = Math.max(0.4, (pt.duration / duration) * 100);
-                      const heightPct = Math.min(90, Math.max(18, pt.rms * 240));
-                      const color = speakerColorMap.get(pt.speakerId) || '#c8a642';
-                      const isSel = selectedPointIds.has(pt.id);
-                      return (
-                        <div
-                          key={pt.id}
-                          style={{
-                            left: `${leftPct}%`,
-                            width: `${widthPct}%`,
-                            height: `${heightPct}%`,
-                            backgroundColor: isSel ? '#ffffff' : color,
-                          }}
-                          className="absolute bottom-1 rounded-t-xs opacity-85"
-                        />
-                      );
-                    })}
-
-                  {/* Playhead Needle */}
-                  {duration > 0 && (
-                    <div
-                      className="absolute top-0 bottom-0 w-0.5 bg-[#f5dfa0] pointer-events-none"
-                      style={{left: `${(currentTime / duration) * 100}%`}}
-                    />
-                  )}
-                </div>
-              </div>
+              <SurgicalTimeline
+                points={points}
+                speakers={speakers}
+                duration={duration}
+                currentTime={currentTime}
+                fps={fps}
+                selectedPointIds={selectedPointIds}
+                onSeek={handleSeek}
+                onSelectPoints={setSelectedPointIds}
+              />
             </div>
           </div>
         )}

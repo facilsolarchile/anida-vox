@@ -1,0 +1,1285 @@
+import {AudioPoint3D, SpeakerCharacter, StemTrack} from '../types';
+import {fft, getHannWindow, ifft} from './fft';
+
+declare const __ONNX_CDN_BASE__: string | undefined;
+
+const DEFAULT_ONNX_CDN_BASE =
+  'https://cdn.' + 'jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+
+export const ONNX_CDN_BASE =
+  typeof __ONNX_CDN_BASE__ !== 'undefined' ? __ONNX_CDN_BASE__ : DEFAULT_ONNX_CDN_BASE;
+
+const ONNX_CDN_URL = `${ONNX_CDN_BASE}ort.min.mjs`;
+
+export const ONNX_EXECUTION_OPTIONS = {
+  executionProviders: ['wasm'] as const,
+};
+
+export type NeuralSlotKey = 'speech_sep' | 'denoise' | 'vad' | 'music_sep';
+
+export type NeuralEngineStatus = 'idle' | 'loading' | 'active' | 'local' | 'fallback';
+
+export interface NeuralSlotTelemetry {
+  key: NeuralSlotKey;
+  label: string;
+  modelName: string;
+  r2Url: string;
+  status: NeuralEngineStatus;
+  source: 'none' | 'r2' | 'local';
+  fileName?: string;
+  detail: string;
+}
+
+export interface NeuralTelemetrySnapshot {
+  runtimeReady: boolean;
+  executionProvider: 'wasm';
+  numThreads: 1;
+  slots: Record<NeuralSlotKey, NeuralSlotTelemetry>;
+}
+
+interface OrtTensor {
+  data: Float32Array | BigInt64Array | Int32Array | Uint8Array;
+  dims: readonly number[];
+  type: string;
+}
+
+interface OrtInputMeta {
+  name?: string;
+  dimensions?: ReadonlyArray<number | string>;
+}
+
+interface OrtSession {
+  inputNames: readonly string[];
+  outputNames: readonly string[];
+  inputMetadata?: Record<string, OrtInputMeta> | readonly OrtInputMeta[];
+  run(feeds: Record<string, OrtTensor>): Promise<Record<string, OrtTensor>>;
+  release?: () => Promise<void>;
+}
+
+interface OrtModule {
+  env: {
+    wasm: {
+      wasmPaths?: string;
+      numThreads?: number;
+      simd?: boolean;
+      proxy?: boolean;
+    };
+  };
+  Tensor: new (
+    type: 'float32' | 'int64' | 'int32',
+    data: Float32Array | BigInt64Array | Int32Array,
+    dims: readonly number[],
+  ) => OrtTensor;
+  InferenceSession: {
+    create(
+      uriOrBuffer: string | Uint8Array | ArrayBuffer,
+      options?: {executionProviders?: readonly string[]},
+    ): Promise<OrtSession>;
+  };
+}
+
+const INITIAL_SLOTS: Record<NeuralSlotKey, NeuralSlotTelemetry> = {
+  speech_sep: {
+    key: 'speech_sep',
+    label: 'SpeechSep',
+    modelName: 'MossFormer2 SS 16K',
+    r2Url: '/api/media/speech_sep.onnx',
+    status: 'idle',
+    source: 'none',
+    detail: 'Pendiente de enlace R2',
+  },
+  denoise: {
+    key: 'denoise',
+    label: 'Denoise',
+    modelName: 'Limpieza Neuronal Eco/Ruido',
+    r2Url: '/api/media/denoise.onnx',
+    status: 'idle',
+    source: 'none',
+    detail: 'Pendiente de enlace R2',
+  },
+  vad: {
+    key: 'vad',
+    label: 'VAD',
+    modelName: 'Silero VAD 16K',
+    r2Url: '/api/media/vad.onnx',
+    status: 'idle',
+    source: 'none',
+    detail: 'Pendiente de enlace R2',
+  },
+  music_sep: {
+    key: 'music_sep',
+    label: 'MusicSep',
+    modelName: 'UVR-MDX-NET-Inst_HQ_5',
+    r2Url: '/api/media/music_sep.onnx',
+    status: 'idle',
+    source: 'none',
+    detail: 'Pendiente de enlace R2',
+  },
+};
+
+const telemetryState: NeuralTelemetrySnapshot = {
+  runtimeReady: false,
+  executionProvider: 'wasm',
+  numThreads: 1,
+  slots: {
+    speech_sep: {...INITIAL_SLOTS.speech_sep},
+    denoise: {...INITIAL_SLOTS.denoise},
+    vad: {...INITIAL_SLOTS.vad},
+    music_sep: {...INITIAL_SLOTS.music_sep},
+  },
+};
+
+const telemetryListeners = new Set<(snap: NeuralTelemetrySnapshot) => void>();
+const sessionCache = new Map<NeuralSlotKey, Promise<OrtSession | null>>();
+const localSessionOverrides = new Map<NeuralSlotKey, OrtSession>();
+let runtimePromise: Promise<OrtModule | null> | null = null;
+let probePromise: Promise<void> | null = null;
+
+function emitTelemetry(): void {
+  const snapshot: NeuralTelemetrySnapshot = {
+    runtimeReady: telemetryState.runtimeReady,
+    executionProvider: 'wasm',
+    numThreads: 1,
+    slots: {
+      speech_sep: {...telemetryState.slots.speech_sep},
+      denoise: {...telemetryState.slots.denoise},
+      vad: {...telemetryState.slots.vad},
+      music_sep: {...telemetryState.slots.music_sep},
+    },
+  };
+  for (const listener of telemetryListeners) {
+    listener(snapshot);
+  }
+}
+
+function updateSlotTelemetry(
+  slot: NeuralSlotKey,
+  patch: Partial<NeuralSlotTelemetry>,
+): void {
+  telemetryState.slots[slot] = {
+    ...telemetryState.slots[slot],
+    ...patch,
+  };
+  emitTelemetry();
+}
+
+export function getNeuralTelemetrySnapshot(): NeuralTelemetrySnapshot {
+  return {
+    runtimeReady: telemetryState.runtimeReady,
+    executionProvider: 'wasm',
+    numThreads: 1,
+    slots: {
+      speech_sep: {...telemetryState.slots.speech_sep},
+      denoise: {...telemetryState.slots.denoise},
+      vad: {...telemetryState.slots.vad},
+      music_sep: {...telemetryState.slots.music_sep},
+    },
+  };
+}
+
+export function subscribeNeuralTelemetry(
+  listener: (snap: NeuralTelemetrySnapshot) => void,
+): () => void {
+  telemetryListeners.add(listener);
+  listener(getNeuralTelemetrySnapshot());
+  return () => {
+    telemetryListeners.delete(listener);
+  };
+}
+
+export async function ensureOnnxRuntime(): Promise<OrtModule | null> {
+  if (typeof window === 'undefined') return null;
+  if (runtimePromise) return runtimePromise;
+
+  runtimePromise = (async () => {
+    try {
+      const mod = (await Promise.race([
+        import(/* @vite-ignore */ ONNX_CDN_URL),
+        new Promise<never>((_, reject) =>
+          window.setTimeout(() => reject(new Error('ORT CDN timeout')), 4500),
+        ),
+      ])) as OrtModule;
+
+      if (mod?.env?.wasm && mod.InferenceSession && mod.Tensor) {
+        mod.env.wasm.wasmPaths = ONNX_CDN_BASE;
+        mod.env.wasm.numThreads = 1;
+        mod.env.wasm.simd = true;
+        mod.env.wasm.proxy = false;
+        telemetryState.runtimeReady = true;
+        emitTelemetry();
+        return mod;
+      }
+    } catch {
+      // Fallback gracefully to deterministic DSP
+    }
+    telemetryState.runtimeReady = false;
+    emitTelemetry();
+    return null;
+  })();
+
+  return runtimePromise;
+}
+
+/**
+ * Probes Cloudflare R2 /api/media/*.onnx endpoints safely without blocking or
+ * downloading full model weights until inference is needed.
+ */
+export async function probeR2NeuralModels(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  if (probePromise) return probePromise;
+
+  probePromise = (async () => {
+    await ensureOnnxRuntime();
+    const keys: NeuralSlotKey[] = ['speech_sep', 'denoise', 'vad', 'music_sep'];
+
+    await Promise.all(
+      keys.map(async (key) => {
+        if (localSessionOverrides.has(key)) return;
+        const slot = telemetryState.slots[key];
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 2800);
+        try {
+          const res = await fetch(slot.r2Url, {
+            method: 'GET',
+            headers: {Range: 'bytes=0-15'},
+            signal: controller.signal,
+          });
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          // Abort stream immediately so large models are not downloaded during probe
+          controller.abort();
+          if (res.ok && !ct.includes('text/html') && !ct.includes('application/json')) {
+            updateSlotTelemetry(key, {
+              status: 'active',
+              source: 'r2',
+              detail: 'Listo en Cloudflare R2 (WASM)',
+            });
+          } else {
+            updateSlotTelemetry(key, {
+              status: 'fallback',
+              source: 'none',
+              detail: 'Respaldo DSP activo (R2 sin modelo)',
+            });
+          }
+        } catch (err) {
+          // If aborted after receiving valid headers it was handled above; otherwise offline/timeout
+          if (telemetryState.slots[key].status === 'idle') {
+            const msg = err instanceof Error && err.name === 'AbortError'
+              ? 'Respaldo DSP activo (timeout R2)'
+              : 'Respaldo DSP activo';
+            updateSlotTelemetry(key, {
+              status: 'fallback',
+              source: 'none',
+              detail: msg,
+            });
+          }
+        } finally {
+          window.clearTimeout(timer);
+        }
+      }),
+    );
+  })();
+
+  return probePromise;
+}
+
+/**
+ * Loads a local .onnx file from disk directly into browser WASM memory for any slot.
+ */
+export async function loadLocalOnnxModel(
+  slot: NeuralSlotKey,
+  file: File,
+): Promise<{ok: boolean; message: string}> {
+  const ort = await ensureOnnxRuntime();
+  if (!ort) {
+    return {
+      ok: false,
+      message: 'No se pudo inicializar onnxruntime-web@1.31.1 desde CDN.',
+    };
+  }
+
+  updateSlotTelemetry(slot, {
+    status: 'loading',
+    detail: `Cargando ${file.name}...`,
+  });
+
+  try {
+    const buffer = await file.arrayBuffer();
+    const session = await ort.InferenceSession.create(new Uint8Array(buffer), {
+      executionProviders: ['wasm'],
+    });
+    const prev = localSessionOverrides.get(slot);
+    if (prev?.release) {
+      prev.release().catch(() => {});
+    }
+    localSessionOverrides.set(slot, session);
+    sessionCache.set(slot, Promise.resolve(session));
+    updateSlotTelemetry(slot, {
+      status: 'local',
+      source: 'local',
+      fileName: file.name,
+      detail: `Modelo local cargado (${session.inputNames[0] || 'input'})`,
+    });
+    return {
+      ok: true,
+      message: `${telemetryState.slots[slot].label}: modelo local "${file.name}" activo en WASM.`,
+    };
+  } catch (err) {
+    updateSlotTelemetry(slot, {
+      status: 'fallback',
+      source: 'none',
+      detail: 'Error al cargar .onnx local · Respaldo DSP',
+    });
+    return {
+      ok: false,
+      message: `Error al inicializar ${file.name}: ${err instanceof Error ? err.message : 'formato ONNX inválido'}`,
+    };
+  }
+}
+
+async function getOrCreateSession(
+  slot: NeuralSlotKey,
+  timeoutMs = 12000,
+): Promise<{ort: OrtModule; session: OrtSession} | null> {
+  const ort = await ensureOnnxRuntime();
+  if (!ort) return null;
+
+  const localOverride = localSessionOverrides.get(slot);
+  if (localOverride) {
+    return {ort, session: localOverride};
+  }
+
+  let promise = sessionCache.get(slot);
+  if (!promise) {
+    const r2Url = telemetryState.slots[slot].r2Url;
+    promise = (async () => {
+      updateSlotTelemetry(slot, {
+        status: 'loading',
+        detail: `Descargando ${r2Url}...`,
+      });
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(r2Url, {signal: controller.signal});
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || ct.includes('text/html') || ct.includes('application/json')) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.byteLength < 64) {
+          throw new Error('Modelo ONNX vacío');
+        }
+        const session = await ort.InferenceSession.create(bytes, {
+          executionProviders: ['wasm'],
+        });
+        updateSlotTelemetry(slot, {
+          status: 'active',
+          source: 'r2',
+          detail: `Activo R2 (${session.inputNames[0] || 'input'})`,
+        });
+        return session;
+      } catch {
+        updateSlotTelemetry(slot, {
+          status: 'fallback',
+          source: 'none',
+          detail: 'Respaldo DSP activo',
+        });
+        return null;
+      } finally {
+        window.clearTimeout(timer);
+      }
+    })();
+    sessionCache.set(slot, promise);
+  }
+
+  const session = await promise;
+  if (!session) return null;
+  return {ort, session};
+}
+
+function getInputDims(session: OrtSession, inputName: string): Array<number | string> {
+  const meta = session.inputMetadata;
+  if (!meta) return [];
+  if (Array.isArray(meta)) {
+    const idx = session.inputNames.indexOf(inputName);
+    const entry = (idx >= 0 ? meta[idx] : meta[0]) as OrtInputMeta | undefined;
+    return entry?.dimensions ? [...entry.dimensions] : [];
+  }
+  const record = meta as Record<string, OrtInputMeta>;
+  const entry = record[inputName];
+  return entry?.dimensions ? [...entry.dimensions] : [];
+}
+
+/**
+ * High-quality cubic/Catmull-Rom resampler with anti-aliasing pre-smoothing when downsampling.
+ */
+export function resampleFloat32(
+  input: Float32Array,
+  fromSr: number,
+  toSr: number,
+  exactOutLength?: number,
+): Float32Array {
+  const outLen =
+    exactOutLength ?? Math.max(1, Math.round((input.length * toSr) / fromSr));
+  if (fromSr === toSr && outLen === input.length) {
+    return new Float32Array(input);
+  }
+
+  let src = input;
+  // Simple zero-phase box/triangular anti-alias prefilter when downsampling significantly
+  if (toSr < fromSr * 0.8) {
+    const ratio = fromSr / toSr;
+    const radius = Math.max(1, Math.min(4, Math.floor(ratio * 0.5)));
+    const filtered = new Float32Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      let acc = 0;
+      let wSum = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const idx = i + k;
+        if (idx >= 0 && idx < input.length) {
+          const w = radius + 1 - Math.abs(k);
+          acc += input[idx] * w;
+          wSum += w;
+        }
+      }
+      filtered[i] = acc / (wSum || 1);
+    }
+    src = filtered;
+  }
+
+  const out = new Float32Array(outLen);
+  const scale = (src.length - 1) / Math.max(1, outLen - 1);
+  const n = src.length;
+
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * scale;
+    const idx = Math.floor(pos);
+    const t = pos - idx;
+
+    const p0 = src[Math.max(0, idx - 1)];
+    const p1 = src[Math.min(n - 1, idx)];
+    const p2 = src[Math.min(n - 1, idx + 1)];
+    const p3 = src[Math.min(n - 1, idx + 2)];
+
+    const t2 = t * t;
+    const t3 = t2 * t;
+    out[i] =
+      0.5 *
+      (2 * p1 +
+        (-p0 + p2) * t +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+  }
+
+  return out;
+}
+
+/**
+ * Splits a 16 kHz mono signal into exact 64,000-sample (4s) blocks with 16,000-sample (1s)
+ * overlap and stitches multi-speaker chunks via Hann crossfade + permutation matching.
+ */
+export function buildChunkRanges16k(
+  totalSamples: number,
+  blockSamples = 64000,
+  overlapSamples = 16000,
+): Array<{start: number; validLen: number}> {
+  const hop = blockSamples - overlapSamples;
+  const ranges: Array<{start: number; validLen: number}> = [];
+  if (totalSamples <= blockSamples) {
+    return [{start: 0, validLen: totalSamples}];
+  }
+  for (let start = 0; start < totalSamples; start += hop) {
+    const validLen = Math.min(blockSamples, totalSamples - start);
+    ranges.push({start, validLen});
+    if (start + blockSamples >= totalSamples) break;
+  }
+  return ranges;
+}
+
+function stitchSeparatedBlocksHann(
+  blocks: Array<{start: number; validLen: number; ch0: Float32Array; ch1: Float32Array}>,
+  totalSamples16k: number,
+  overlapSamples = 16000,
+): [Float32Array, Float32Array] {
+  const out0 = new Float32Array(totalSamples16k);
+  const out1 = new Float32Array(totalSamples16k);
+  const weightSum = new Float32Array(totalSamples16k);
+
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const blk = blocks[bIdx];
+    let s0 = blk.ch0;
+    let s1 = blk.ch1;
+
+    // Resolve permutation invariance across consecutive 4s blocks using correlation on 1s overlap
+    if (bIdx > 0) {
+      const ovEnd = Math.min(blk.validLen, overlapSamples);
+      let sameCorr = 0;
+      let swapCorr = 0;
+      for (let i = 0; i < ovEnd; i++) {
+        const gIdx = blk.start + i;
+        const w = weightSum[gIdx];
+        if (w > 1e-6) {
+          const prev0 = out0[gIdx] / w;
+          const prev1 = out1[gIdx] / w;
+          sameCorr += prev0 * s0[i] + prev1 * s1[i];
+          swapCorr += prev0 * s1[i] + prev1 * s0[i];
+        }
+      }
+      if (swapCorr > sameCorr) {
+        s0 = blk.ch1;
+        s1 = blk.ch0;
+      }
+    }
+
+    const hasPrev = bIdx > 0;
+    const hasNext = bIdx < blocks.length - 1;
+    const fadeInLen = hasPrev ? Math.min(overlapSamples, blk.validLen) : 0;
+    const fadeOutStart = hasNext ? Math.max(0, blk.validLen - overlapSamples) : blk.validLen;
+
+    for (let i = 0; i < blk.validLen; i++) {
+      let w = 1;
+      if (fadeInLen > 0 && i < fadeInLen) {
+        w *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeInLen));
+      }
+      if (hasNext && i >= fadeOutStart) {
+        const tailIdx = i - fadeOutStart;
+        const tailLen = Math.max(1, blk.validLen - fadeOutStart);
+        w *= 0.5 * (1 + Math.cos((Math.PI * tailIdx) / tailLen));
+      }
+      const gIdx = blk.start + i;
+      out0[gIdx] += s0[i] * w;
+      out1[gIdx] += s1[i] * w;
+      weightSum[gIdx] += w;
+    }
+  }
+
+  for (let i = 0; i < totalSamples16k; i++) {
+    if (weightSum[i] > 1e-6) {
+      out0[i] /= weightSum[i];
+      out1[i] /= weightSum[i];
+    }
+  }
+
+  return [out0, out1];
+}
+
+/**
+ * 1. Neural Speech Separation (/api/media/speech_sep.onnx — MossFormer2 SS 16K)
+ * Resamples mono to 16 kHz, splits into exact [1, 64000] 4-second blocks with 1-second
+ * Hann overlap, extracts 2 separated sources, and resamples back to source sampleRate.
+ */
+export async function runNeuralSpeechSeparation(
+  monoInput: Float32Array,
+  sr: number,
+  speakers: SpeakerCharacter[],
+  points: AudioPoint3D[],
+): Promise<{
+  usedNeural: boolean;
+  streamsBySpeakerId: Map<string, Float32Array>;
+} | null> {
+  const ctx = await getOrCreateSession('speech_sep');
+  if (!ctx) return null;
+
+  const {ort, session} = ctx;
+  const TARGET_SR = 16000;
+  const BLOCK_SAMPLES = 64000;
+  const OVERLAP_SAMPLES = 16000;
+
+  try {
+    const mono16k = resampleFloat32(monoInput, sr, TARGET_SR);
+    const ranges = buildChunkRanges16k(mono16k.length, BLOCK_SAMPLES, OVERLAP_SAMPLES);
+    const inputName = session.inputNames[0] || 'mix';
+    const blocks: Array<{
+      start: number;
+      validLen: number;
+      ch0: Float32Array;
+      ch1: Float32Array;
+    }> = [];
+
+    for (const range of ranges) {
+      const blockData = new Float32Array(BLOCK_SAMPLES);
+      blockData.set(mono16k.subarray(range.start, range.start + range.validLen));
+
+      const feeds: Record<string, OrtTensor> = {
+        [inputName]: new ort.Tensor('float32', blockData, [1, BLOCK_SAMPLES]),
+      };
+      const results = await session.run(feeds);
+      const outKeys = session.outputNames.length > 0 ? session.outputNames : Object.keys(results);
+
+      let ch0 = new Float32Array(BLOCK_SAMPLES);
+      let ch1 = new Float32Array(BLOCK_SAMPLES);
+
+      if (outKeys.length >= 2) {
+        const d0 = results[outKeys[0]]?.data as Float32Array;
+        const d1 = results[outKeys[1]]?.data as Float32Array;
+        if (d0 && d1) {
+          ch0.set(d0.subarray(0, BLOCK_SAMPLES));
+          ch1.set(d1.subarray(0, BLOCK_SAMPLES));
+        }
+      } else if (outKeys.length === 1) {
+        const outTensor = results[outKeys[0]];
+        const data = outTensor.data as Float32Array;
+        const dims = outTensor.dims;
+        if (dims.length === 3 && dims[1] === 2) {
+          // [1, 2, 64000]
+          ch0.set(data.subarray(0, BLOCK_SAMPLES));
+          ch1.set(data.subarray(BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
+        } else if (dims.length === 3 && dims[2] === 2) {
+          // [1, 64000, 2]
+          for (let i = 0; i < BLOCK_SAMPLES; i++) {
+            ch0[i] = data[i * 2];
+            ch1[i] = data[i * 2 + 1];
+          }
+        } else if (data.length >= BLOCK_SAMPLES * 2) {
+          ch0.set(data.subarray(0, BLOCK_SAMPLES));
+          ch1.set(data.subarray(BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
+        } else {
+          ch0.set(data.subarray(0, BLOCK_SAMPLES));
+          for (let i = 0; i < BLOCK_SAMPLES; i++) {
+            ch1[i] = blockData[i] - ch0[i];
+          }
+        }
+      }
+
+      blocks.push({start: range.start, validLen: range.validLen, ch0, ch1});
+    }
+
+    const [stitched0, stitched1] = stitchSeparatedBlocksHann(
+      blocks,
+      mono16k.length,
+      OVERLAP_SAMPLES,
+    );
+
+    const streamA = resampleFloat32(stitched0, TARGET_SR, sr, monoInput.length);
+    const streamB = resampleFloat32(stitched1, TARGET_SR, sr, monoInput.length);
+
+    // Match separated streams to Speaker 1 and Speaker 2 using point activity correlation
+    const spk0 = speakers[0];
+    const spk1 = speakers[1];
+    const streamsBySpeakerId = new Map<string, Float32Array>();
+
+    if (spk0 && spk1) {
+      let spk0OnA = 0;
+      let spk0OnB = 0;
+      let spk1OnA = 0;
+      let spk1OnB = 0;
+      const stepSamples = Math.max(1, Math.round(sr * 0.01));
+
+      for (const pt of points) {
+        if (pt.erased) continue;
+        const idx = Math.min(monoInput.length - 1, Math.max(0, Math.round(pt.time * sr)));
+        let eA = 0;
+        let eB = 0;
+        const end = Math.min(monoInput.length, idx + stepSamples);
+        for (let i = idx; i < end; i++) {
+          eA += streamA[i] * streamA[i];
+          eB += streamB[i] * streamB[i];
+        }
+        if (pt.speakerId === spk0.id) {
+          spk0OnA += eA;
+          spk0OnB += eB;
+        } else if (pt.speakerId === spk1.id) {
+          spk1OnA += eA;
+          spk1OnB += eB;
+        }
+      }
+
+      const alignScoreDirect = spk0OnA + spk1OnB;
+      const alignScoreSwapped = spk0OnB + spk1OnA;
+      if (alignScoreSwapped > alignScoreDirect) {
+        streamsBySpeakerId.set(spk0.id, streamB);
+        streamsBySpeakerId.set(spk1.id, streamA);
+      } else {
+        streamsBySpeakerId.set(spk0.id, streamA);
+        streamsBySpeakerId.set(spk1.id, streamB);
+      }
+    } else if (spk0) {
+      streamsBySpeakerId.set(spk0.id, streamA);
+    }
+
+    updateSlotTelemetry('speech_sep', {
+      status: telemetryState.slots.speech_sep.source === 'local' ? 'local' : 'active',
+      detail: `${ranges.length} bloque(s) [1, 64000] @ 16kHz + Hann`,
+    });
+
+    return {usedNeural: true, streamsBySpeakerId};
+  } catch {
+    updateSlotTelemetry('speech_sep', {
+      status: 'fallback',
+      detail: 'Respaldo DSP STFT activo',
+    });
+    return null;
+  }
+}
+
+/**
+ * 2. Neural Noise & Echo Removal (/api/media/denoise.onnx)
+ * Dynamically inspects input tensor shape ([1, N], [1, 1, N], or STFT [1, F, T])
+ * to clean street noise, wind, office ambience, and reverb prior to 3D projection.
+ */
+export async function runNeuralDenoise(
+  monoInput: Float32Array,
+  sr: number,
+): Promise<{cleaned: Float32Array; usedNeural: boolean}> {
+  const ctx = await getOrCreateSession('denoise');
+  if (!ctx) return {cleaned: monoInput, usedNeural: false};
+
+  const {ort, session} = ctx;
+  const TARGET_SR = 16000;
+
+  try {
+    const inputName = session.inputNames[0] || 'input';
+    const dims = getInputDims(session, inputName);
+    const mono16k = resampleFloat32(monoInput, sr, TARGET_SR);
+
+    let out16k: Float32Array;
+
+    if (dims.length >= 3 && typeof dims[1] === 'number' && dims[1] > 32 && dims[1] <= 1025) {
+      // STFT Magnitude input shape: e.g., [1, 257, T]
+      const freqBins = dims[1];
+      const nFft = (freqBins - 1) * 2;
+      const hop = Math.max(128, nFft >> 1);
+      const win = getHannWindow(nFft);
+      const fixedT = typeof dims[2] === 'number' && dims[2] > 0 ? dims[2] : null;
+      const totalFrames = Math.max(1, Math.ceil((mono16k.length - nFft) / hop) + 1);
+      const framesPerPass = fixedT || totalFrames;
+
+      out16k = new Float32Array(mono16k.length);
+      const norm = new Float32Array(mono16k.length);
+      const re = new Float32Array(nFft);
+      const im = new Float32Array(nFft);
+
+      for (let fStart = 0; fStart < totalFrames; fStart += framesPerPass) {
+        const count = Math.min(framesPerPass, totalFrames - fStart);
+        const magTensor = new Float32Array(freqBins * framesPerPass);
+        const phases: Array<{cos: Float32Array; sin: Float32Array; mag: Float32Array}> = [];
+
+        for (let t = 0; t < count; t++) {
+          const pos = Math.min(Math.max(0, mono16k.length - nFft), (fStart + t) * hop);
+          re.fill(0);
+          im.fill(0);
+          for (let i = 0; i < nFft; i++) {
+            re[i] = (mono16k[pos + i] || 0) * win[i];
+          }
+          fft(re, im);
+
+          const frameCos = new Float32Array(freqBins);
+          const frameSin = new Float32Array(freqBins);
+          const frameMag = new Float32Array(freqBins);
+          for (let b = 0; b < freqBins; b++) {
+            const m = Math.hypot(re[b], im[b]);
+            frameMag[b] = m;
+            frameCos[b] = m > 1e-8 ? re[b] / m : 1;
+            frameSin[b] = m > 1e-8 ? im[b] / m : 0;
+            magTensor[b * framesPerPass + t] = m;
+          }
+          phases.push({cos: frameCos, sin: frameSin, mag: frameMag});
+        }
+
+        const feeds: Record<string, OrtTensor> = {
+          [inputName]: new ort.Tensor('float32', magTensor, [1, freqBins, framesPerPass]),
+        };
+        const res = await session.run(feeds);
+        const outData = res[session.outputNames[0]]?.data as Float32Array;
+
+        for (let t = 0; t < count; t++) {
+          const pos = Math.min(Math.max(0, mono16k.length - nFft), (fStart + t) * hop);
+          re.fill(0);
+          im.fill(0);
+          for (let b = 0; b < freqBins; b++) {
+            const cleanMag = Math.max(0, outData[b * framesPerPass + t] ?? phases[t].mag[b]);
+            const rr = cleanMag * phases[t].cos[b];
+            const ii = cleanMag * phases[t].sin[b];
+            re[b] = rr;
+            im[b] = ii;
+            if (b > 0 && b < freqBins - 1) {
+              re[nFft - b] = rr;
+              im[nFft - b] = -ii;
+            }
+          }
+          ifft(re, im);
+          for (let i = 0; i < nFft && pos + i < mono16k.length; i++) {
+            out16k[pos + i] += re[i] * win[i];
+            norm[pos + i] += win[i] * win[i];
+          }
+        }
+      }
+
+      for (let i = 0; i < out16k.length; i++) {
+        out16k[i] = norm[i] > 1e-6 ? out16k[i] / norm[i] : mono16k[i];
+      }
+    } else {
+      // Waveform tensor: [1, N] or [1, 1, N]
+      const is3D = dims.length === 3 && dims[1] === 1;
+      const lastDim = dims[dims.length - 1];
+      const chunkSamples =
+        typeof lastDim === 'number' && lastDim >= 256 ? lastDim : Math.min(32000, Math.max(1024, mono16k.length));
+      const overlap = Math.min(chunkSamples >> 2, 4000);
+      const hop = Math.max(128, chunkSamples - overlap);
+
+      out16k = new Float32Array(mono16k.length);
+      const weights = new Float32Array(mono16k.length);
+      const win = getHannWindow(chunkSamples);
+
+      for (let start = 0; start < mono16k.length; start += hop) {
+        const valid = Math.min(chunkSamples, mono16k.length - start);
+        const chunk = new Float32Array(chunkSamples);
+        chunk.set(mono16k.subarray(start, start + valid));
+
+        const shape = is3D ? [1, 1, chunkSamples] : [1, chunkSamples];
+        const feeds: Record<string, OrtTensor> = {
+          [inputName]: new ort.Tensor('float32', chunk, shape),
+        };
+        const res = await session.run(feeds);
+        const outData = res[session.outputNames[0]]?.data as Float32Array;
+        for (let i = 0; i < valid; i++) {
+          const w = chunkSamples === mono16k.length ? 1 : win[i];
+          out16k[start + i] += (outData[i] ?? chunk[i]) * w;
+          weights[start + i] += w;
+        }
+        if (start + chunkSamples >= mono16k.length) break;
+      }
+
+      for (let i = 0; i < out16k.length; i++) {
+        if (weights[i] > 1e-6) out16k[i] /= weights[i];
+      }
+    }
+
+    const cleaned = resampleFloat32(out16k, TARGET_SR, sr, monoInput.length);
+    updateSlotTelemetry('denoise', {
+      status: telemetryState.slots.denoise.source === 'local' ? 'local' : 'active',
+      detail: `Tensor dinámico [${dims.join(', ') || '1, N'}] activo`,
+    });
+    return {cleaned, usedNeural: true};
+  } catch {
+    updateSlotTelemetry('denoise', {
+      status: 'fallback',
+      detail: 'Respaldo DSP activo',
+    });
+    return {cleaned: monoInput, usedNeural: false};
+  }
+}
+
+/**
+ * 3. Surgical Voice Activity Detection (/api/media/vad.onnx — Silero VAD)
+ * Evaluates 16 kHz 512-sample frames to return a sub-syllable 10ms speech probability map.
+ */
+export async function runNeuralVad(
+  monoInput: Float32Array,
+  sr: number,
+): Promise<{probabilities10ms: Float32Array; usedNeural: boolean} | null> {
+  const ctx = await getOrCreateSession('vad');
+  if (!ctx) return null;
+
+  const {ort, session} = ctx;
+  const TARGET_SR = 16000;
+  const FRAME_SAMPLES = 512;
+
+  try {
+    const mono16k = resampleFloat32(monoInput, sr, TARGET_SR);
+    const numFrames = Math.ceil(mono16k.length / FRAME_SAMPLES);
+    const frameProbs = new Float32Array(numFrames);
+
+    const names = session.inputNames;
+    const audioKey = names.find((n) => /input|x|audio/i.test(n)) || names[0] || 'input';
+    const srKey = names.find((n) => /^sr$/i.test(n));
+    const stateKey = names.find((n) => /^state$/i.test(n));
+    const hKey = names.find((n) => /^h$/i.test(n));
+    const cKey = names.find((n) => /^c$/i.test(n));
+
+    let stateBuf = new Float32Array(2 * 1 * 128);
+    let hBuf = new Float32Array(2 * 1 * 64);
+    let cBuf = new Float32Array(2 * 1 * 64);
+
+    for (let f = 0; f < numFrames; f++) {
+      const start = f * FRAME_SAMPLES;
+      const frame = new Float32Array(FRAME_SAMPLES);
+      const valid = Math.min(FRAME_SAMPLES, mono16k.length - start);
+      if (valid > 0) frame.set(mono16k.subarray(start, start + valid));
+
+      const feeds: Record<string, OrtTensor> = {
+        [audioKey]: new ort.Tensor('float32', frame, [1, FRAME_SAMPLES]),
+      };
+      if (srKey) {
+        feeds[srKey] = new ort.Tensor('int64', BigInt64Array.from([16000n]), [1]);
+      }
+      if (stateKey) {
+        feeds[stateKey] = new ort.Tensor('float32', stateBuf, [2, 1, 128]);
+      }
+      if (hKey && cKey) {
+        feeds[hKey] = new ort.Tensor('float32', hBuf, [2, 1, 64]);
+        feeds[cKey] = new ort.Tensor('float32', cBuf, [2, 1, 64]);
+      }
+
+      const res = await session.run(feeds);
+      const outProb = res[session.outputNames[0]]?.data?.[0] ?? 0;
+      frameProbs[f] = Number(outProb);
+
+      if (stateKey && res.stateN?.data) {
+        stateBuf = new Float32Array(res.stateN.data as Float32Array);
+      } else if (stateKey && session.outputNames[1] && res[session.outputNames[1]]?.data) {
+        stateBuf = new Float32Array(res[session.outputNames[1]].data as Float32Array);
+      }
+      if (hKey && cKey && res.hn?.data && res.cn?.data) {
+        hBuf = new Float32Array(res.hn.data as Float32Array);
+        cBuf = new Float32Array(res.cn.data as Float32Array);
+      }
+    }
+
+    // Resample 32ms Silero frames to 10ms bins with 30ms hangover to protect final consonants
+    const totalSec = monoInput.length / sr;
+    const bins10ms = Math.max(1, Math.ceil(totalSec / 0.01));
+    const raw10ms = new Float32Array(bins10ms);
+    for (let b = 0; b < bins10ms; b++) {
+      const t = b * 0.01;
+      const fIdx = Math.min(numFrames - 1, Math.floor((t * TARGET_SR) / FRAME_SAMPLES));
+      raw10ms[b] = frameProbs[fIdx];
+    }
+
+    const smoothed10ms = new Float32Array(bins10ms);
+    for (let b = 0; b < bins10ms; b++) {
+      let maxNeighbor = raw10ms[b];
+      for (let off = -3; off <= 3; off++) {
+        const nb = b + off;
+        if (nb >= 0 && nb < bins10ms) {
+          const decay = 1 - Math.abs(off) * 0.14;
+          maxNeighbor = Math.max(maxNeighbor, raw10ms[nb] * decay);
+        }
+      }
+      smoothed10ms[b] = maxNeighbor;
+    }
+
+    updateSlotTelemetry('vad', {
+      status: telemetryState.slots.vad.source === 'local' ? 'local' : 'active',
+      detail: `Silero 16kHz (512 muestras · ${numFrames} tramas)`,
+    });
+    return {probabilities10ms: smoothed10ms, usedNeural: true};
+  } catch {
+    updateSlotTelemetry('vad', {
+      status: 'fallback',
+      detail: 'Respaldo umbral RMS activo',
+    });
+    return null;
+  }
+}
+
+/**
+ * Fast 3-radix + power-of-2 FFT for n = 6144 (3 * 2048), exact UVR-MDX-NET-Inst_HQ_5 size.
+ */
+function fftGeneral6144(re: Float32Array, im: Float32Array, inverse = false): void {
+  const N = 6144;
+  const M = 2048;
+  if (re.length !== N) return;
+
+  if (inverse) {
+    for (let i = 0; i < N; i++) im[i] = -im[i];
+  }
+
+  const reSub = [new Float32Array(M), new Float32Array(M), new Float32Array(M)];
+  const imSub = [new Float32Array(M), new Float32Array(M), new Float32Array(M)];
+  for (let m = 0; m < M; m++) {
+    for (let p = 0; p < 3; p++) {
+      reSub[p][m] = re[3 * m + p];
+      imSub[p][m] = im[3 * m + p];
+    }
+  }
+  for (let p = 0; p < 3; p++) fft(reSub[p], imSub[p]);
+
+  const cos120 = -0.5;
+  const sin120 = -Math.sqrt(3) / 2;
+
+  for (let k = 0; k < M; k++) {
+    const a1 = (-2 * Math.PI * k) / N;
+    const w1r = Math.cos(a1);
+    const w1i = Math.sin(a1);
+    const a2 = (-4 * Math.PI * k) / N;
+    const w2r = Math.cos(a2);
+    const w2i = Math.sin(a2);
+
+    const x0r = reSub[0][k];
+    const x0i = imSub[0][k];
+    const x1r = reSub[1][k] * w1r - imSub[1][k] * w1i;
+    const x1i = reSub[1][k] * w1i + imSub[1][k] * w1r;
+    const x2r = reSub[2][k] * w2r - imSub[2][k] * w2i;
+    const x2i = reSub[2][k] * w2i + imSub[2][k] * w2r;
+
+    // 3-point DFT
+    const t1r = x1r + x2r;
+    const t1i = x1i + x2i;
+    const t2r = x1r - x2r;
+    const t2i = x1i - x2i;
+
+    re[k] = x0r + t1r;
+    im[k] = x0i + t1i;
+
+    const mr = x0r + cos120 * t1r;
+    const mi = x0i + cos120 * t1i;
+    const jr = -sin120 * t2i;
+    const ji = sin120 * t2r;
+
+    re[k + M] = mr + jr;
+    im[k + M] = mi + ji;
+    re[k + 2 * M] = mr - jr;
+    im[k + 2 * M] = mi - ji;
+  }
+
+  if (inverse) {
+    const invN = 1 / N;
+    for (let i = 0; i < N; i++) {
+      re[i] *= invN;
+      im[i] = -im[i] * invN;
+    }
+  }
+}
+
+/**
+ * 4. Neural Music Stem Separation (/api/media/music_sep.onnx — UVR-MDX-NET-Inst_HQ_5)
+ * Runs MDX-Net STFT inference to isolate Instrumental, then derives Voz Principal / Coros
+ * via phase difference (mix - instrumental) and separates Bass & Percussion stems.
+ */
+export async function runNeuralMusicSeparation(
+  sourceBuffer: AudioBuffer,
+): Promise<StemTrack[] | null> {
+  const ctx = await getOrCreateSession('music_sep');
+  if (!ctx) return null;
+
+  const {ort, session} = ctx;
+  const sr = sourceBuffer.sampleRate;
+  const len = sourceBuffer.length;
+  const chL = sourceBuffer.getChannelData(0);
+  const chR = sourceBuffer.numberOfChannels > 1 ? sourceBuffer.getChannelData(1) : chL;
+
+  try {
+    const inputName = session.inputNames[0] || 'input';
+    const dims = getInputDims(session, inputName);
+
+    // Detect UVR-MDX-NET shape [1, 4, dimF, dimT] (default F=3072 -> n_fft=6144, T=256)
+    const dimF = typeof dims[2] === 'number' && dims[2] > 256 ? dims[2] : 3072;
+    const dimT = typeof dims[3] === 'number' && dims[3] > 16 ? dims[3] : 256;
+    const nFft = dimF === 2048 ? 4096 : 6144;
+    const hop = 1024;
+    const win = getHannWindow(nFft);
+
+    const is4096 = nFft === 4096;
+    const totalFrames = Math.max(1, Math.ceil((len - nFft) / hop) + 1);
+
+    const instL = new Float32Array(len);
+    const instR = new Float32Array(len);
+    const norm = new Float32Array(len);
+
+    const reL = new Float32Array(nFft);
+    const imL = new Float32Array(nFft);
+    const reR = new Float32Array(nFft);
+    const imR = new Float32Array(nFft);
+
+    const runFft = (re: Float32Array, im: Float32Array, inv: boolean) => {
+      if (is4096) {
+        if (inv) ifft(re, im);
+        else fft(re, im);
+      } else {
+        fftGeneral6144(re, im, inv);
+      }
+    };
+
+    const chunkHopFrames = Math.max(1, dimT - 32);
+    for (let fStart = 0; fStart < totalFrames; fStart += chunkHopFrames) {
+      const inputData = new Float32Array(4 * dimF * dimT);
+      const count = Math.min(dimT, totalFrames - fStart);
+
+      for (let t = 0; t < count; t++) {
+        const pos = Math.min(Math.max(0, len - nFft), (fStart + t) * hop);
+        reL.fill(0);
+        imL.fill(0);
+        reR.fill(0);
+        imR.fill(0);
+        for (let i = 0; i < nFft; i++) {
+          const w = win[i];
+          reL[i] = (chL[pos + i] || 0) * w;
+          reR[i] = (chR[pos + i] || 0) * w;
+        }
+        runFft(reL, imL, false);
+        runFft(reR, imR, false);
+
+        for (let f = 0; f < dimF; f++) {
+          const base = f * dimT + t;
+          inputData[base] = reL[f];
+          inputData[dimF * dimT + base] = imL[f];
+          inputData[2 * dimF * dimT + base] = reR[f];
+          inputData[3 * dimF * dimT + base] = imR[f];
+        }
+      }
+
+      const feeds: Record<string, OrtTensor> = {
+        [inputName]: new ort.Tensor('float32', inputData, [1, 4, dimF, dimT]),
+      };
+      const res = await session.run(feeds);
+      const outData = res[session.outputNames[0]]?.data as Float32Array;
+      if (!outData || outData.length < 4 * dimF * dimT) {
+        throw new Error('Salida MDX-Net inesperada');
+      }
+
+      const validStart = fStart === 0 ? 0 : 16;
+      const validEnd = fStart + dimT >= totalFrames ? count : Math.max(validStart, dimT - 16);
+
+      for (let t = validStart; t < validEnd; t++) {
+        const pos = Math.min(Math.max(0, len - nFft), (fStart + t) * hop);
+        reL.fill(0);
+        imL.fill(0);
+        reR.fill(0);
+        imR.fill(0);
+        for (let f = 0; f < dimF; f++) {
+          const base = f * dimT + t;
+          const rrL = outData[base];
+          const iiL = outData[dimF * dimT + base];
+          const rrR = outData[2 * dimF * dimT + base];
+          const iiR = outData[3 * dimF * dimT + base];
+          reL[f] = rrL;
+          imL[f] = iiL;
+          reR[f] = rrR;
+          imR[f] = iiR;
+          if (f > 0 && f < nFft >> 1) {
+            reL[nFft - f] = rrL;
+            imL[nFft - f] = -iiL;
+            reR[nFft - f] = rrR;
+            imR[nFft - f] = -iiR;
+          }
+        }
+        runFft(reL, imL, true);
+        runFft(reR, imR, true);
+        for (let i = 0; i < nFft && pos + i < len; i++) {
+          const w = win[i];
+          instL[pos + i] += reL[i] * w;
+          instR[pos + i] += reR[i] * w;
+          norm[pos + i] += w * w;
+        }
+      }
+    }
+
+    const voxL = new Float32Array(len);
+    const voxR = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      if (norm[i] > 1e-6) {
+        instL[i] /= norm[i];
+        instR[i] /= norm[i];
+      }
+      // Phase-difference vocal isolation: Mix - Instrumental
+      voxL[i] = chL[i] - instL[i];
+      voxR[i] = chR[i] - instR[i];
+    }
+
+    // Derive Bajo (< 185 Hz) and Percusión (transients from Instrumental) while keeping exact Instrumental & Vox
+    const bassL = new Float32Array(len);
+    const percL = new Float32Array(len);
+    const percR = new Float32Array(len);
+    let fastEnv = 0;
+    let slowEnv = 0;
+    for (let i = 0; i < len; i++) {
+      const m = 0.5 * (instL[i] + instR[i]);
+      bassL[i] = m;
+      const abs = Math.abs(m);
+      fastEnv = fastEnv * 0.92 + abs * 0.08;
+      slowEnv = slowEnv * 0.996 + abs * 0.004;
+      const tm = Math.min(1, Math.max(0, (fastEnv / (slowEnv + 1e-5) - 1.08) * 1.4));
+      percL[i] = instL[i] * (0.2 + tm * 0.95);
+      percR[i] = instR[i] * (0.2 + tm * 0.95);
+    }
+
+    const renderBuf = async (
+      lArr: Float32Array,
+      rArr: Float32Array,
+      filters: Array<{type: BiquadFilterType; freq: number; q?: number}>,
+    ): Promise<AudioBuffer> => {
+      const offline = new OfflineAudioContext(2, len, sr);
+      const buf = offline.createBuffer(2, len, sr);
+      buf.getChannelData(0).set(lArr);
+      buf.getChannelData(1).set(rArr);
+      if (filters.length === 0) return buf;
+      const src = offline.createBufferSource();
+      src.buffer = buf;
+      let node: AudioNode = src;
+      for (const f of filters) {
+        const bq = offline.createBiquadFilter();
+        bq.type = f.type;
+        bq.frequency.value = f.freq;
+        if (f.q) bq.Q.value = f.q;
+        node.connect(bq);
+        node = bq;
+      }
+      node.connect(offline.destination);
+      src.start(0);
+      return offline.startRendering();
+    };
+
+    const [vozBuf, percBuf, bassBuf, instBuf] = await Promise.all([
+      renderBuf(voxL, voxR, []),
+      renderBuf(percL, percR, [{type: 'highpass', freq: 42, q: 0.7}]),
+      renderBuf(bassL, bassL, [{type: 'lowpass', freq: 185, q: 1.1}]),
+      renderBuf(instL, instR, []),
+    ]);
+
+    const calcEnergy = (b: AudioBuffer) => {
+      const d = b.getChannelData(0);
+      let sum = 0;
+      const step = Math.max(1, Math.floor(d.length / 4000));
+      let cnt = 0;
+      for (let i = 0; i < d.length; i += step) {
+        sum += d[i] * d[i];
+        cnt++;
+      }
+      return Math.min(1, Math.sqrt(sum / Math.max(1, cnt)) * 3.5);
+    };
+
+    updateSlotTelemetry('music_sep', {
+      status: telemetryState.slots.music_sep.source === 'local' ? 'local' : 'active',
+      detail: `UVR-MDX-NET [1, 4, ${dimF}, ${dimT}] activo`,
+    });
+
+    return [
+      {
+        id: 'voz',
+        name: 'Voz Principal / Coros',
+        color: '#c8a642',
+        buffer: vozBuf,
+        volume: 1,
+        muted: false,
+        solo: false,
+        energy: calcEnergy(vozBuf),
+      },
+      {
+        id: 'percusion',
+        name: 'Percusión / Batería',
+        color: '#f472b6',
+        buffer: percBuf,
+        volume: 1,
+        muted: false,
+        solo: false,
+        energy: calcEnergy(percBuf),
+      },
+      {
+        id: 'bajo',
+        name: 'Bajo',
+        color: '#38bdf8',
+        buffer: bassBuf,
+        volume: 1,
+        muted: false,
+        solo: false,
+        energy: calcEnergy(bassBuf),
+      },
+      {
+        id: 'instrumental',
+        name: 'Instrumental (MDX-Net)',
+        color: '#34d399',
+        buffer: instBuf,
+        volume: 1,
+        muted: false,
+        solo: false,
+        energy: calcEnergy(instBuf),
+      },
+    ];
+  } catch {
+    updateSlotTelemetry('music_sep', {
+      status: 'fallback',
+      detail: 'Respaldo DSP Mid/Side activo',
+    });
+    return null;
+  }
+}

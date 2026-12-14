@@ -1,13 +1,28 @@
 import {
-  AudioPoint3D,
-  CleanupSettings,
-  EnvironmentType,
-  LoudnessMetrics,
-  LufsPreset,
-  SpeakerCharacter,
-  StemTrack,
-  VoiceFingerprint,
-} from '../types';
+  ensureOnnxRuntime,
+  getNeuralTelemetrySnapshot,
+  loadLocalOnnxModel,
+  ONNX_EXECUTION_OPTIONS,
+  probeR2NeuralModels,
+  runNeuralMusicSeparation,
+  subscribeNeuralTelemetry,
+} from '../audio/onnxNeuralEngine';
+import {LoudnessMetrics, LufsPreset, StemTrack} from '../types';
+export type {NeuralSlotKey, NeuralTelemetrySnapshot} from '../audio/onnxNeuralEngine';
+export {
+  extractAudioPoints3D,
+  extractAudioPoints3DWithNeural,
+  extractVoiceFingerprintFromBuffer,
+  renderCleanedAudioBuffer,
+  renderIsolatedSpeakerBuffer,
+} from '../audio/separationEngine';
+export {
+  getNeuralTelemetrySnapshot,
+  loadLocalOnnxModel,
+  ONNX_EXECUTION_OPTIONS,
+  probeR2NeuralModels,
+  subscribeNeuralTelemetry,
+};
 
 export const SPEAKER_PALETTE = [
   '#c8a642', // ANIDA Gold
@@ -20,46 +35,15 @@ export const SPEAKER_PALETTE = [
   '#2dd4bf', // Teal
 ];
 
-const DEFAULT_ONNX_CDN_BASE =
-  'https://cdn.' + 'jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
-
-const ONNX_CDN_BASE =
-  typeof __ONNX_CDN_BASE__ !== 'undefined' ? __ONNX_CDN_BASE__ : DEFAULT_ONNX_CDN_BASE;
-
-const ONNX_CDN_URL = `${ONNX_CDN_BASE}ort.min.mjs`;
-
-export const ONNX_EXECUTION_OPTIONS = {
-  executionProviders: ['wasm'] as const,
-};
-
-declare const __ONNX_CDN_BASE__: string | undefined;
-
-let cachedOnnxRuntime: unknown | null = null;
-
 export async function tryInitOnnxWebFromCdn(): Promise<{
   ready: boolean;
   executionProviders: readonly ['wasm'];
 }> {
-  if (cachedOnnxRuntime) {
-    return {ready: true, executionProviders: ONNX_EXECUTION_OPTIONS.executionProviders};
-  }
-  try {
-    const mod = (await Promise.race([
-      import(/* @vite-ignore */ ONNX_CDN_URL),
-      new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error('timeout')), 2000)),
-    ])) as {
-      env?: {wasm?: {wasmPaths?: string; numThreads?: number}};
-    };
-    if (mod?.env?.wasm) {
-      mod.env.wasm.wasmPaths = ONNX_CDN_BASE;
-      mod.env.wasm.numThreads = 1;
-      cachedOnnxRuntime = mod;
-      return {ready: true, executionProviders: ONNX_EXECUTION_OPTIONS.executionProviders};
-    }
-  } catch {
-    // Fallback gracefully to native Web Audio DSP kernel
-  }
-  return {ready: false, executionProviders: ONNX_EXECUTION_OPTIONS.executionProviders};
+  const ort = await ensureOnnxRuntime();
+  return {
+    ready: Boolean(ort),
+    executionProviders: ONNX_EXECUTION_OPTIONS.executionProviders,
+  };
 }
 
 export function getAudioContext(): AudioContext {
@@ -101,8 +85,8 @@ export function createDemoMultispeakerBuffer(ctx: AudioContext): AudioBuffer {
     {start: 0.6, end: 3.4, f0: 122, formant1: 520, formant2: 1450, pan: -0.35},
     {start: 3.8, end: 6.9, f0: 218, formant1: 710, formant2: 2100, pan: 0.4},
     {start: 7.3, end: 10.6, f0: 162, formant1: 610, formant2: 1750, pan: 0.05},
-    {start: 11.0, end: 13.2, f0: 125, formant1: 540, formant2: 1480, pan: -0.32},
-    {start: 13.5, end: 15.5, f0: 222, formant1: 730, formant2: 2150, pan: 0.38},
+    {start: 11.0, end: 15.4, f0: 125, formant1: 540, formant2: 1480, pan: -0.32},
+    {start: 13.0, end: 15.6, f0: 222, formant1: 730, formant2: 2150, pan: 0.38},
   ];
 
   // Deterministic pseudo-random noise
@@ -241,398 +225,7 @@ export function createDemoMusicMixBuffer(ctx: AudioContext): AudioBuffer {
   return buffer;
 }
 
-function estimateF0Autocorrelation(frame: Float32Array, sr: number): number {
-  const minLag = Math.floor(sr / 360);
-  const maxLag = Math.min(frame.length - 1, Math.floor(sr / 70));
-  let bestLag = 0;
-  let bestCorr = 0;
-  let energy = 0;
-  for (let i = 0; i < frame.length; i++) energy += frame[i] * frame[i];
-  if (energy < 1e-5) return 0;
-
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    let corr = 0;
-    for (let i = 0; i < frame.length - lag; i++) {
-      corr += frame[i] * frame[i + lag];
-    }
-    const norm = corr / energy;
-    if (norm > bestCorr) {
-      bestCorr = norm;
-      bestLag = lag;
-    }
-  }
-  if (bestCorr < 0.25 || bestLag === 0) return 0;
-  return sr / bestLag;
-}
-
-export function extractVoiceFingerprintFromBuffer(
-  buffer: AudioBuffer,
-  startSec = 0,
-  durationSec = 3,
-  source: 'microfono' | 'fragmento' = 'fragmento',
-): VoiceFingerprint {
-  const sr = buffer.sampleRate;
-  const ch0 = buffer.getChannelData(0);
-  const startIdx = Math.max(0, Math.floor(startSec * sr));
-  const endIdx = Math.min(ch0.length, Math.floor((startSec + durationSec) * sr));
-  const winSize = Math.min(2048, endIdx - startIdx);
-  if (winSize < 256) {
-    return {f0: 155, centroid: 1400, formantRatio: 0.5, sampleDuration: durationSec, source};
-  }
-
-  let f0Sum = 0;
-  let f0Count = 0;
-  let zcrSum = 0;
-  let frames = 0;
-
-  for (let pos = startIdx; pos + winSize <= endIdx; pos += winSize) {
-    const slice = ch0.subarray(pos, pos + winSize);
-    const f0 = estimateF0Autocorrelation(slice, sr);
-    if (f0 >= 70 && f0 <= 360) {
-      f0Sum += f0;
-      f0Count++;
-    }
-    let zcr = 0;
-    for (let i = 1; i < slice.length; i++) {
-      if ((slice[i - 1] >= 0 && slice[i] < 0) || (slice[i - 1] < 0 && slice[i] >= 0)) zcr++;
-    }
-    zcrSum += (zcr / slice.length) * (sr / 2);
-    frames++;
-  }
-
-  const avgF0 = f0Count > 0 ? f0Sum / f0Count : 160;
-  const avgCentroid = frames > 0 ? zcrSum / frames : 1300;
-  const formantRatio = Math.max(0.1, Math.min(1, avgCentroid / 3500));
-
-  return {
-    f0: Math.round(avgF0),
-    centroid: Math.round(avgCentroid),
-    formantRatio: Number(formantRatio.toFixed(3)),
-    sampleDuration: durationSec,
-    source,
-  };
-}
-
-/**
- * Extracts 3D spatial points from an AudioBuffer and assigns each point
- * to a speaker via voice-print matching or automatic K-means clustering.
- */
-export function extractAudioPoints3D(
-  buffer: AudioBuffer,
-  speakers: SpeakerCharacter[],
-): AudioPoint3D[] {
-  const sr = buffer.sampleRate;
-  const chL = buffer.getChannelData(0);
-  const chR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : chL;
-  const duration = buffer.duration;
-
-  // Target ~320-600 points for crisp, smooth 3D trajectories
-  const targetPoints = Math.min(600, Math.max(160, Math.floor(duration * 24)));
-  const hopSamples = Math.max(512, Math.floor(chL.length / targetPoints));
-  const winSamples = Math.min(2048, hopSamples);
-
-  const rawPoints: Omit<AudioPoint3D, 'speakerId'>[] = [];
-
-  for (let idx = 0, id = 0; idx + winSamples <= chL.length; idx += hopSamples, id++) {
-    let sumSq = 0;
-    let sumL = 0;
-    let sumR = 0;
-    let zcr = 0;
-    const mono = new Float32Array(winSamples);
-
-    for (let i = 0; i < winSamples; i++) {
-      const l = chL[idx + i];
-      const r = chR[idx + i];
-      const m = 0.5 * (l + r);
-      mono[i] = m;
-      sumSq += m * m;
-      sumL += l * l;
-      sumR += r * r;
-      if (i > 0 && ((mono[i - 1] >= 0 && m < 0) || (mono[i - 1] < 0 && m >= 0))) {
-        zcr++;
-      }
-    }
-
-    const rms = Math.sqrt(sumSq / winSamples);
-    if (rms < 0.012) continue;
-
-    const f0 = estimateF0Autocorrelation(mono, sr) || 135 + (zcr / winSamples) * 180;
-    const centroid = (zcr / winSamples) * (sr / 2);
-    const formantRatio = Math.max(0.05, Math.min(1, centroid / 3800));
-    const pan = (sumR - sumL) / (sumL + sumR + 1e-8);
-    const time = idx / sr;
-
-    // 3D volumetric coordinates:
-    // X = Pan + pitch spread, Y = F0 height, Z = Temporal sweep around studio ring
-    const angle = (time / Math.max(1, duration)) * Math.PI * 2;
-    const x = pan * 3.4 + Math.cos(angle) * (1.2 + formantRatio * 1.4);
-    const y = ((Math.min(340, Math.max(80, f0)) - 190) / 130) * 2.4;
-    const z = Math.sin(angle) * (1.5 + rms * 4.5) + (formantRatio - 0.5) * 1.8;
-
-    rawPoints.push({
-      id,
-      time,
-      duration: hopSamples / sr,
-      x,
-      y,
-      z,
-      rms,
-      f0,
-      centroid,
-      formantRatio,
-      pan,
-      erased: false,
-    });
-  }
-
-  if (rawPoints.length === 0 || speakers.length === 0) return [];
-
-  const hasVoicePrints = speakers.some((s) => s.voicePrint !== null);
-
-  if (hasVoicePrints) {
-    return rawPoints.map((pt) => {
-      let bestId = speakers[0].id;
-      let bestDist = Infinity;
-      for (const sp of speakers) {
-        if (!sp.voicePrint) continue;
-        const df0 = (pt.f0 - sp.voicePrint.f0) / 65;
-        const dc = (pt.centroid - sp.voicePrint.centroid) / 900;
-        const dfr = (pt.formantRatio - sp.voicePrint.formantRatio) / 0.25;
-        const dist = df0 * df0 + dc * dc + dfr * dfr;
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestId = sp.id;
-        }
-      }
-      return {...pt, speakerId: bestId};
-    });
-  }
-
-  // Unsupervised deterministic K-Means clustering on (f0, centroid, pan)
-  const k = Math.min(speakers.length, rawPoints.length);
-  const f0Sorted = [...rawPoints].sort((a, b) => a.f0 - b.f0);
-  const centroids = Array.from({length: k}, (_, i) => {
-    const sample = f0Sorted[Math.floor(((i + 0.5) / k) * f0Sorted.length)];
-    return {f0: sample.f0, centroid: sample.centroid, pan: sample.pan};
-  });
-
-  const assignments = new Array<number>(rawPoints.length).fill(0);
-  for (let iter = 0; iter < 8; iter++) {
-    for (let i = 0; i < rawPoints.length; i++) {
-      const p = rawPoints[i];
-      let minD = Infinity;
-      let bestC = 0;
-      for (let c = 0; c < k; c++) {
-        const df0 = (p.f0 - centroids[c].f0) / 60;
-        const dc = (p.centroid - centroids[c].centroid) / 900;
-        const dp = (p.pan - centroids[c].pan) / 0.7;
-        const d = df0 * df0 + dc * dc + dp * dp;
-        if (d < minD) {
-          minD = d;
-          bestC = c;
-        }
-      }
-      assignments[i] = bestC;
-    }
-    const sums = Array.from({length: k}, () => ({f0: 0, centroid: 0, pan: 0, n: 0}));
-    for (let i = 0; i < rawPoints.length; i++) {
-      const a = assignments[i];
-      sums[a].f0 += rawPoints[i].f0;
-      sums[a].centroid += rawPoints[i].centroid;
-      sums[a].pan += rawPoints[i].pan;
-      sums[a].n++;
-    }
-    for (let c = 0; c < k; c++) {
-      if (sums[c].n > 0) {
-        centroids[c] = {
-          f0: sums[c].f0 / sums[c].n,
-          centroid: sums[c].centroid / sums[c].n,
-          pan: sums[c].pan / sums[c].n,
-        };
-      }
-    }
-  }
-
-  return rawPoints.map((pt, idx) => ({
-    ...pt,
-    speakerId: speakers[assignments[idx] % speakers.length].id,
-  }));
-}
-
-/**
- * Offline Web Audio DSP pipeline applying the 5 independent rodaje artifact cleaners,
- * room environment profile, per-speaker solo/mute/gain, and erased 3D point muting.
- */
-export async function renderCleanedAudioBuffer(
-  sourceBuffer: AudioBuffer,
-  environment: EnvironmentType,
-  cleanup: CleanupSettings,
-  points: AudioPoint3D[],
-  speakers: SpeakerCharacter[],
-): Promise<AudioBuffer> {
-  const sr = sourceBuffer.sampleRate;
-  const offline = new OfflineAudioContext(
-    sourceBuffer.numberOfChannels,
-    sourceBuffer.length,
-    sr,
-  );
-
-  // Clone and apply sample-domain speaker gating, erased regions, and de-reverb/boom transient trimming
-  const preBuffer = offline.createBuffer(
-    sourceBuffer.numberOfChannels,
-    sourceBuffer.length,
-    sr,
-  );
-
-  const anySolo = speakers.some((s) => s.solo);
-  const speakerMap = new Map(speakers.map((s) => [s.id, s]));
-
-  // Build quick time-grid multiplier from 3D points
-  const gridResolution = 0.02; // 20ms bins
-  const gridLen = Math.ceil(sourceBuffer.duration / gridResolution) + 1;
-  const gainGrid = new Float32Array(gridLen).fill(1);
-
-  if (points.length > 0) {
-    for (const pt of points) {
-      const startBin = Math.max(0, Math.floor(pt.time / gridResolution));
-      const endBin = Math.min(
-        gridLen - 1,
-        Math.ceil((pt.time + pt.duration) / gridResolution),
-      );
-      let g = 1;
-      if (pt.erased) {
-        g = 0.02;
-      } else {
-        const sp = speakerMap.get(pt.speakerId);
-        if (sp) {
-          if (sp.muted || (anySolo && !sp.solo)) g = 0.04;
-          else g = sp.gain;
-        }
-      }
-      for (let b = startBin; b <= endBin; b++) {
-        gainGrid[b] = g;
-      }
-    }
-  }
-
-  for (let ch = 0; ch < sourceBuffer.numberOfChannels; ch++) {
-    const src = sourceBuffer.getChannelData(ch);
-    const dst = preBuffer.getChannelData(ch);
-    let envFollower = 0;
-
-    for (let i = 0; i < src.length; i++) {
-      let sample = src[i];
-
-      // Per-speaker & 3D Eraser gain
-      const bin = Math.min(gridLen - 1, Math.floor(i / (sr * gridResolution)));
-      sample *= gainGrid[bin];
-
-      // De-Reverb downward envelope expander
-      if (cleanup.deReverb) {
-        const abs = Math.abs(sample);
-        envFollower = abs > envFollower ? abs : envFollower * 0.9965 + abs * 0.0035;
-        if (envFollower < 0.045) {
-          sample *= Math.max(0.22, envFollower / 0.045);
-        }
-      }
-
-      // Wind/Popping plosive soft-knee suppression
-      if (cleanup.windPop && Math.abs(sample) > 0.72) {
-        sample = Math.sign(sample) * (0.72 + (Math.abs(sample) - 0.72) * 0.25);
-      }
-
-      dst[i] = sample;
-    }
-  }
-
-  const srcNode = offline.createBufferSource();
-  srcNode.buffer = preBuffer;
-
-  let head: AudioNode = srcNode;
-
-  // 1. Boom Thump (< 120 Hz surgical HPF)
-  if (cleanup.boomThump) {
-    const hpf = offline.createBiquadFilter();
-    hpf.type = 'highpass';
-    hpf.frequency.value = 118;
-    hpf.Q.value = 0.9;
-    head.connect(hpf);
-    head = hpf;
-  }
-
-  // 2. Wind / Popping (85-110 Hz steep HPF)
-  if (cleanup.windPop) {
-    const windHpf = offline.createBiquadFilter();
-    windHpf.type = 'highpass';
-    windHpf.frequency.value = 95;
-    windHpf.Q.value = 1.2;
-    head.connect(windHpf);
-    head = windHpf;
-  }
-
-  // 3. Electrical Hum / AC (50 Hz Chile/EU & 60 Hz + 100/120 Hz surgical Notches)
-  if (cleanup.electricalHum) {
-    for (const freq of [50, 60, 100, 120]) {
-      const notch = offline.createBiquadFilter();
-      notch.type = 'notch';
-      notch.frequency.value = freq;
-      notch.Q.value = 14;
-      head.connect(notch);
-      head = notch;
-    }
-  }
-
-  // 4. Lavalier Clothes Rustle (2.5 - 7.5 kHz adaptive notch/dip)
-  if (cleanup.lavalierRustle) {
-    const dip1 = offline.createBiquadFilter();
-    dip1.type = 'peaking';
-    dip1.frequency.value = 3400;
-    dip1.Q.value = 1.5;
-    dip1.gain.value = -7.5;
-    head.connect(dip1);
-    head = dip1;
-
-    const dip2 = offline.createBiquadFilter();
-    dip2.type = 'peaking';
-    dip2.frequency.value = 5800;
-    dip2.Q.value = 1.6;
-    dip2.gain.value = -6.5;
-    head.connect(dip2);
-    head = dip2;
-  }
-
-  // 5. Environment Acoustic Profile
-  const envPresence = offline.createBiquadFilter();
-  envPresence.type = 'peaking';
-  if (environment === 'Calle / Exterior') {
-    envPresence.frequency.value = 2400;
-    envPresence.gain.value = 2.5;
-  } else if (environment === 'Oficina / Interior') {
-    envPresence.frequency.value = 320;
-    envPresence.gain.value = -2.0;
-  } else if (environment === 'Pieza con Eco / Reverberación') {
-    envPresence.frequency.value = 450;
-    envPresence.gain.value = -3.2;
-  } else {
-    envPresence.frequency.value = 3000;
-    envPresence.gain.value = 1.2;
-  }
-  head.connect(envPresence);
-  head = envPresence;
-
-  // Broadcast dialogue safety compressor
-  const comp = offline.createDynamicsCompressor();
-  comp.threshold.value = -18;
-  comp.knee.value = 12;
-  comp.ratio.value = 2.6;
-  comp.attack.value = 0.008;
-  comp.release.value = 0.14;
-  head.connect(comp);
-  comp.connect(offline.destination);
-
-  srcNode.start(0);
-  return offline.startRendering();
-}
+// Voice separation, 10ms/4096-FFT analysis, and STFT Wiener rendering live in src/audio/separationEngine.ts
 
 /**
  * Decomposes mixed stereo audio into 4 stems (Voz Principal, Percusión, Bajo, Instrumental)
@@ -640,6 +233,13 @@ export async function renderCleanedAudioBuffer(
  */
 export async function separateMusicStems(sourceBuffer: AudioBuffer): Promise<StemTrack[]> {
   await tryInitOnnxWebFromCdn();
+
+  // Attempt UVR-MDX-NET-Inst_HQ_5 neural inference via R2 / local .onnx first
+  const neuralStems = await runNeuralMusicSeparation(sourceBuffer);
+  if (neuralStems && neuralStems.length === 4) {
+    return neuralStems;
+  }
+
   const sr = sourceBuffer.sampleRate;
   const len = sourceBuffer.length;
   const chL = sourceBuffer.getChannelData(0);

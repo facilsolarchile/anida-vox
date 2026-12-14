@@ -66,6 +66,9 @@ export interface VoiceFingerprint {
   f0: number;
   centroid: number;
   formantRatio: number;
+  formant1?: number;
+  formant2?: number;
+  spectralEnvelope?: number[];
   sampleDuration: number;
   source: 'microfono' | 'fragmento';
 }
@@ -77,6 +80,9 @@ export interface SpeakerCharacter {
   muted: boolean;
   solo: boolean;
   gain: number;
+  vocalSelectivity: number; // 0..100 -> Wiener mask exponent p = 1.0..4.0
+  otherTurnAttenuationDb: number; // -12..-60 dB (at -60 = total silence)
+  releaseMs: number; // 10..200 ms gate release
   voicePrint: VoiceFingerprint | null;
 }
 
@@ -93,6 +99,8 @@ export interface AudioPoint3D {
   formantRatio: number;
   pan: number;
   speakerId: string;
+  secondarySpeakerId?: string | null;
+  overlapRatio?: number;
   erased: boolean;
 }
 

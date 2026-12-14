@@ -92,6 +92,9 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   const [reassignTarget, setReassignTarget] = useState<string>(speakers[0]?.id || '');
   const [lassoPoly, setLassoPoly] = useState<Array<{x: number; y: number}>>([]);
   const [webglLost, setWebglLost] = useState(false);
+  const [nodeSizeScale, setNodeSizeScale] = useState(1.0);
+  const [brushRadiusPx, setBrushRadiusPx] = useState(24);
+  const [cursorPos, setCursorPos] = useState<{x: number; y: number} | null>(null);
 
   // Sync reassign target if speakers change
   useEffect(() => {
@@ -109,6 +112,8 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     lifetimeSeconds,
     toolMode,
     selectedPointIds,
+    nodeSizeScale,
+    brushRadiusPx,
   });
   stateRef.current = {
     points,
@@ -118,6 +123,8 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     lifetimeSeconds,
     toolMode,
     selectedPointIds,
+    nodeSizeScale,
+    brushRadiusPx,
   };
 
   const callbacksRef = useRef({
@@ -233,9 +240,9 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     playheadRing.position.y = -3.05;
     scene.add(playheadRing);
 
-    // Pre-allocate InstancedMesh for up to 1200 points (1 draw call)
-    const maxCapacity = 1200;
-    const sphereGeo = new THREE.IcosahedronGeometry(0.11, 2);
+    // Pre-allocate InstancedMesh for up to 18000 sub-syllable 10ms points (1 draw call)
+    const maxCapacity = 18000;
+    const sphereGeo = new THREE.IcosahedronGeometry(0.085, 1);
     const sphereMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.22,
@@ -341,6 +348,7 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
         lifetimeSeconds: life,
         toolMode: mode,
         selectedPointIds: selIds,
+        nodeSizeScale: nodeScale,
       } = stateRef.current;
 
       controls.enabled = mode === 'orbit';
@@ -374,17 +382,19 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
             ? Math.max(0.18, 1 - Math.max(0, curT - pt.time) / Math.max(0.1, life))
             : 0.92;
 
-        const isNearPlayhead = timeDelta < 0.18;
+        const isNearPlayhead = timeDelta < 0.14;
         const mutedOrInactive =
           pt.erased || (sp && (sp.muted || (anySolo && !sp.solo)));
 
-        const baseScale = pt.erased
-          ? 0.25
-          : (0.65 + pt.rms * 2.2) *
-            (isSelected ? 1.55 : isNearPlayhead ? 1.45 : inTrail ? trailFactor : 0.32);
+        const baseScale =
+          (pt.erased
+            ? 0.25
+            : (0.62 + pt.rms * 2.1) *
+              (isSelected ? 1.55 : isNearPlayhead ? 1.45 : inTrail ? trailFactor : 0.34)) *
+          nodeScale;
 
         _vec3.set(pt.x, pt.y, pt.z);
-        _scale.setScalar(Math.max(0.15, Math.min(2.6, baseScale)));
+        _scale.setScalar(Math.max(0.1, Math.min(3.5, baseScale)));
         _mat4.compose(_vec3, _quat, _scale);
         instancedMesh.setMatrixAt(i, _mat4);
 
@@ -517,7 +527,7 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   const applyBrushAt = (px: number, py: number, width: number, height: number) => {
     const ctx = threeRef.current;
     if (!ctx) return;
-    const radiusPx = 28;
+    const radiusPx = stateRef.current.brushRadiusPx;
     const newlyErased: number[] = [];
 
     for (const pt of stateRef.current.points) {
@@ -537,8 +547,13 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDraggingRef.current) return;
     const coords = getLocalCoords(e);
+    if (toolMode === 'eraser' || toolMode === 'lasso') {
+      setCursorPos({x: coords.x, y: coords.y});
+    } else if (cursorPos) {
+      setCursorPos(null);
+    }
+    if (!isDraggingRef.current) return;
     if (toolMode === 'lasso') {
       const next = [...lassoPointsRef.current, {x: coords.x, y: coords.y}];
       lassoPointsRef.current = next;
@@ -558,12 +573,16 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
       const rect = overlayRef.current?.getBoundingClientRect();
       if (poly.length >= 3 && ctx && rect) {
         const picked = new Set<number>();
+        const tol = Math.max(4, stateRef.current.brushRadiusPx * 0.25);
         for (const pt of stateRef.current.points) {
           _vec3.set(pt.x, pt.y, pt.z).project(ctx.camera);
           if (_vec3.z > 1) continue;
           const sx = ((_vec3.x + 1) / 2) * rect.width;
           const sy = ((-_vec3.y + 1) / 2) * rect.height;
-          if (pointInPolygon(sx, sy, poly)) {
+          if (
+            pointInPolygon(sx, sy, poly) ||
+            poly.some((v) => Math.hypot(v.x - sx, v.y - sy) <= tol)
+          ) {
             picked.add(pt.id);
           }
         }
@@ -595,7 +614,10 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerLeave={handlePointerUp}
+        onPointerLeave={() => {
+          setCursorPos(null);
+          handlePointerUp();
+        }}
         className={`absolute inset-0 ${
           toolMode === 'orbit'
             ? 'pointer-events-none'
@@ -615,11 +637,25 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
             />
           </svg>
         )}
+
+        {toolMode === 'eraser' && cursorPos && (
+          <div
+            className="pointer-events-none absolute rounded-full border border-[#c8a642] bg-[#c8a642]/10"
+            style={{
+              left: cursorPos.x - brushRadiusPx,
+              top: cursorPos.y - brushRadiusPx,
+              width: brushRadiusPx * 2,
+              height: brushRadiusPx * 2,
+            }}
+          />
+        )}
       </div>
 
       {/* Minimal Top-Left Axis Legend */}
-      <div className="absolute top-3 left-3 pointer-events-none flex items-center gap-3 px-3 py-1.5 rounded-lg bg-[#0c0f12]/85 border border-white/10 text-[11px] text-[#a4b0be]">
+      <div className="absolute top-3 left-3 pointer-events-none flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#0c0f12]/85 border border-white/10 text-[11px] text-[#a4b0be]">
         <span className="font-semibold text-[#e8ecf1]">Volumen Acústico 3DX</span>
+        <span aria-hidden="true">·</span>
+        <span className="font-mono">10 ms · FFT 4096</span>
         <span aria-hidden="true">·</span>
         <span className="font-mono">Y: F0 · X: Paneo · Z: Tiempo</span>
       </div>
@@ -698,27 +734,73 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
               })}
             </div>
 
-            {/* Estela / Lifetime Slider */}
-            <div className="flex items-center gap-2.5">
-              <label
-                htmlFor="lifetime-slider"
-                className="text-xs text-[#a4b0be] whitespace-nowrap"
-              >
-                Estela
-              </label>
-              <input
-                id="lifetime-slider"
-                type="range"
-                min={0.1}
-                max={5.0}
-                step={0.1}
-                value={lifetimeSeconds}
-                onChange={(e) => onLifetimeChange(Number(e.target.value))}
-                className="w-24 accent-[#c8a642] cursor-pointer"
-              />
-              <span className="font-mono text-xs text-[#e8ecf1] w-10 text-right tabular-nums">
-                {lifetimeSeconds.toFixed(1)}s
-              </span>
+            {/* Estela, Node Size & Brush/Lasso Radius Sliders */}
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="lifetime-slider"
+                  className="text-[11px] text-[#a4b0be] whitespace-nowrap"
+                >
+                  Estela
+                </label>
+                <input
+                  id="lifetime-slider"
+                  type="range"
+                  min={0.1}
+                  max={5.0}
+                  step={0.1}
+                  value={lifetimeSeconds}
+                  onChange={(e) => onLifetimeChange(Number(e.target.value))}
+                  className="w-16 accent-[#c8a642] cursor-pointer"
+                />
+                <span className="font-mono text-[11px] text-[#e8ecf1] w-8 text-right tabular-nums">
+                  {lifetimeSeconds.toFixed(1)}s
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="nodesize-slider"
+                  className="text-[11px] text-[#a4b0be] whitespace-nowrap"
+                >
+                  Nodo
+                </label>
+                <input
+                  id="nodesize-slider"
+                  type="range"
+                  min={0.3}
+                  max={2.4}
+                  step={0.1}
+                  value={nodeSizeScale}
+                  onChange={(e) => setNodeSizeScale(Number(e.target.value))}
+                  className="w-16 accent-[#c8a642] cursor-pointer"
+                />
+                <span className="font-mono text-[11px] text-[#e8ecf1] w-8 text-right tabular-nums">
+                  {nodeSizeScale.toFixed(1)}x
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="brushradius-slider"
+                  className="text-[11px] text-[#a4b0be] whitespace-nowrap"
+                >
+                  Radio
+                </label>
+                <input
+                  id="brushradius-slider"
+                  type="range"
+                  min={6}
+                  max={64}
+                  step={2}
+                  value={brushRadiusPx}
+                  onChange={(e) => setBrushRadiusPx(Number(e.target.value))}
+                  className="w-16 accent-[#c8a642] cursor-pointer"
+                />
+                <span className="font-mono text-[11px] text-[#e8ecf1] w-9 text-right tabular-nums">
+                  {brushRadiusPx}px
+                </span>
+              </div>
             </div>
 
             {/* Reassign & Undo Actions */}
