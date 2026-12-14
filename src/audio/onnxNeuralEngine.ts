@@ -950,71 +950,66 @@ export async function runNeuralSpeechSeparationRaw(
       const blockData = new Float32Array(BLOCK_SAMPLES);
       blockData.set(mono16k.subarray(range.start, range.start + range.validLen));
 
-       let results: Record<string, {data: Float32Array; dims: readonly number[]}> | null = null;
+       await new Promise((r) => setTimeout(r, 30));
+      let evaluatedResults: Record<string, {data: Float32Array; dims: readonly number[]}> | null = null;
       try {
-        results = await runWorkerInference(
+        evaluatedResults = await runWorkerInference(
           'speech_sep',
           telemetryState.slots.speech_sep.r2Url,
           blockData,
           [1, BLOCK_SAMPLES],
         );
-      } catch {
-        results = null;
+      } catch (err) {
+        console.warn('[ANIDA MossFormer2]', err);
+        evaluatedResults = null;
       }
 
-      let evaluatedResults: Record<string, {data: Float32Array; dims: readonly number[]}>;
-      if (results) {
-        evaluatedResults = results;
-      } else {
+      if (!evaluatedResults) {
         const feeds: Record<string, OrtTensor> = {
           [inputName]: new ort.Tensor('float32', blockData, [1, BLOCK_SAMPLES]),
         };
-        const mainRes = await session.run(feeds);
-        await yieldToUi();
-        evaluatedResults = {};
-        for (const k of Object.keys(mainRes)) {
-          evaluatedResults[k] = {
-            data: new Float32Array(mainRes[k].data as Float32Array),
-            dims: mainRes[k].dims,
-          };
+        try {
+          const mainRes = await session.run(feeds);
+          evaluatedResults = {};
+          for (const k of Object.keys(mainRes)) {
+            evaluatedResults[k] = {
+              data: new Float32Array(mainRes[k].data as Float32Array),
+              dims: mainRes[k].dims,
+            };
+          }
+        } catch (err) {
+          console.warn('[ANIDA MossFormer2]', err);
+          throw err;
         }
       }
-      await yieldToUi();
+      await new Promise((r) => setTimeout(r, 30));
 
-      const outKeys = session.outputNames.length > 0 ? session.outputNames : Object.keys(evaluatedResults);
-
+      const outNames = session.outputNames.length > 0 ? session.outputNames : Object.keys(evaluatedResults);
       const ch0 = new Float32Array(BLOCK_SAMPLES);
       const ch1 = new Float32Array(BLOCK_SAMPLES);
 
-      const src0Key =
-        outKeys.find((k) => /^source_?0$/i.test(k)) ||
-        outKeys.find((k) => /^(spk|s)_?0$/i.test(k)) ||
-        outKeys[0];
-      const src1Key =
-        outKeys.find((k) => /^source_?1$/i.test(k)) ||
-        outKeys.find((k) => /^(spk|s)_?1$/i.test(k)) ||
-        outKeys[1];
-
-      if (src0Key && src1Key && src0Key !== src1Key && evaluatedResults[src0Key] && evaluatedResults[src1Key]) {
-        const d0 = evaluatedResults[src0Key].data as Float32Array;
-        const d1 = evaluatedResults[src1Key].data as Float32Array;
+      if (outNames.length >= 2 && evaluatedResults[outNames[0]] && evaluatedResults[outNames[1]]) {
+        const d0 = evaluatedResults[outNames[0]].data;
+        const d1 = evaluatedResults[outNames[1]].data;
         ch0.set(d0.subarray(0, Math.min(BLOCK_SAMPLES, d0.length)));
         ch1.set(d1.subarray(0, Math.min(BLOCK_SAMPLES, d1.length)));
-      } else if (outKeys.length >= 1) {
-        const outTensor = evaluatedResults[src0Key || outKeys[0]];
-        const data = outTensor.data as Float32Array;
+      } else if (outNames.length === 1) {
+        const outTensor = evaluatedResults[outNames[0]];
+        const data = outTensor.data;
         const dims = outTensor.dims;
-        if ((dims.length === 3 && dims[1] === 2) || (dims.length === 2 && dims[0] === 2)) {
-          ch0.set(data.subarray(0, BLOCK_SAMPLES));
-          ch1.set(data.subarray(BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
-        } else if ((dims.length === 3 && dims[2] === 2) || (dims.length === 2 && dims[1] === 2)) {
-          for (let i = 0; i < BLOCK_SAMPLES; i++) {
-            ch0[i] = data[i * 2];
-            ch1[i] = data[i * 2 + 1];
+        if (data.length >= BLOCK_SAMPLES * 2) {
+          if ((dims.length === 3 && dims[1] === 2) || (dims.length === 2 && dims[0] === 2)) {
+            ch0.set(data.subarray(0, BLOCK_SAMPLES));
+            ch1.set(data.subarray(BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
+          } else if ((dims.length === 3 && dims[2] === 2) || (dims.length === 2 && dims[1] === 2)) {
+            for (let i = 0; i < BLOCK_SAMPLES; i++) {
+              ch0[i] = data[i * 2];
+              ch1[i] = data[i * 2 + 1];
+            }
+          } else {
+            ch0.set(data.subarray(0, BLOCK_SAMPLES));
+            ch1.set(data.subarray(BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
           }
-        } else if (data.length >= BLOCK_SAMPLES * 2) {
-          ch0.set(data.subarray(0, BLOCK_SAMPLES));
-          ch1.set(data.subarray(BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
         } else {
           ch0.set(data.subarray(0, Math.min(BLOCK_SAMPLES, data.length)));
           for (let i = 0; i < BLOCK_SAMPLES; i++) {
@@ -1095,7 +1090,8 @@ export async function runNeuralSpeechSeparationRaw(
       processedMask,
       blocksProcessed: selectedRanges.length,
     };
-  } catch {
+  } catch (err) {
+    console.warn('[ANIDA MossFormer2]', err);
     updateSlotTelemetry('speech_sep', {
       status: 'fallback',
       progressPct: undefined,
