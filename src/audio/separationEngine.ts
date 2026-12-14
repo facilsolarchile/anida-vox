@@ -17,9 +17,8 @@ import {
 import {
   resampleFloat32,
   runNeuralDenoise,
-  runNeuralSpeechSeparation,
-  runNeuralSpeechSeparationRaw,
   runNeuralVad,
+  yieldToUi,
 } from './onnxNeuralEngine';
 
 const ANALYSIS_FFT_SIZE = 4096;
@@ -936,11 +935,34 @@ export interface AutoImportAnalysisResult {
 }
 
 /**
- * 100% Automatic Import Pipeline:
- * 1. Neural Denoise (denoise.onnx) + Silero Voice Activity Detection (vad.onnx)
- * 2. Overlapping Speech Separation (speech_sep.onnx — MossFormer2 SS 16K)
- * 3. Automatic F0 + MFCC speaker discovery & clustering -> generates Personaje 1, Personaje 2, ...
- *    already calibrated with voicePrint & ready for 1-click Solo / Isolate / WAV export.
+ * Merges simultaneous two-voice overlap detections (`secondarySpeakerId !== null`)
+ * into padded time ranges so MossFormer2 only runs on actual overlap 4s blocks.
+ */
+export function computeOverlapBlockRangesSec(
+  points: AudioPoint3D[],
+  padSec = 0.35,
+  mergeGapSec = 1.25,
+): Array<{startSec: number; endSec: number}> {
+  const raw: Array<{startSec: number; endSec: number}> = [];
+  for (const pt of points) {
+    if (pt.erased || !pt.secondarySpeakerId) continue;
+    const s = Math.max(0, pt.time - padSec);
+    const e = pt.time + Math.max(0.05, pt.duration) + padSec;
+    if (raw.length > 0 && s <= raw[raw.length - 1].endSec + mergeGapSec) {
+      raw[raw.length - 1].endSec = Math.max(raw[raw.length - 1].endSec, e);
+    } else {
+      raw.push({startSec: s, endSec: e});
+    }
+  }
+  return raw;
+}
+
+/**
+ * 100% Fast Automatic Import Pipeline (< 1.5s):
+ * 1. Silero Voice Activity Detection (vad.onnx, 2 MB, yielded to UI)
+ * 2. Sub-syllable 10ms FFT + YIN F0/MFCC extraction + 450ms Temporal Median Filter
+ * 3. Instant STFT Wiener overlap mask + absolute `gain = 0` on other-speaker turns.
+ *    (Heavy 67MB MossFormer2 runs selectively only on overlap blocks on demand.)
  */
 export async function autoAnalyzeImportedAudio(
   buffer: AudioBuffer,
@@ -957,32 +979,35 @@ export async function autoAnalyzeImportedAudio(
   }
 
   onStage?.('Detectando voz con vad.onnx...');
-  const denoiseRes = await runNeuralDenoise(mono, sr);
-  const analysisMono = denoiseRes.usedNeural ? denoiseRes.cleaned : mono;
-  const vadRes = await runNeuralVad(analysisMono, sr);
+  await yieldToUi();
+  const vadRes = await runNeuralVad(mono, sr);
 
-  onStage?.('Separando voces superpuestas con speech_sep.onnx...');
-  const speechSepRaw = await runNeuralSpeechSeparationRaw(analysisMono, sr);
+  onStage?.('Separando personajes con STFT + filtro de mediana 450 ms...');
+  await yieldToUi();
 
-  onStage?.('Agrupando hablantes automáticamente por huella vocal (F0 + MFCC)...');
-
-  // Extract raw 10ms speech frames with F0 + MFCC across VAD-active windows
+  // Extract raw 10ms speech frames with F0 + MFCC across VAD-active windows (yielding periodically to keep UI fluid)
   const vadProbs = vadRes?.usedNeural ? vadRes.probabilities10ms : undefined;
   const minHop = Math.max(128, Math.round(sr * ANALYSIS_HOP_SEC));
-  const maxPointsCap = 18000;
+  const maxPointsCap = 12000;
   const hopSamples = Math.max(minHop, Math.floor(len / maxPointsCap));
   const winSamples = Math.min(ANALYSIS_WIN_SIZE, Math.max(512, len));
   const winBuf = new Float32Array(winSamples);
 
   const rawFrames: RawPointInternal[] = [];
+  let lastYieldMs = performance.now();
   for (let idx = 0, id = 0; idx + winSamples <= len; idx += hopSamples, id++) {
+    if ((id & 63) === 63 || performance.now() - lastYieldMs >= 14) {
+      await yieldToUi();
+      lastYieldMs = performance.now();
+    }
+
     let sumSq = 0;
     let sumL = 0;
     let sumR = 0;
     for (let i = 0; i < winSamples; i++) {
       const l = chL[idx + i];
       const r = chR[idx + i];
-      const m = analysisMono[idx + i];
+      const m = mono[idx + i];
       winBuf[i] = m;
       sumSq += m * m;
       sumL += l * l;
@@ -1060,8 +1085,8 @@ export async function autoAnalyzeImportedAudio(
       points: [],
       cachedNeuralStreams: null,
       usedVadOnnx: Boolean(vadRes?.usedNeural),
-      usedSpeechSepOnnx: Boolean(speechSepRaw?.usedNeural),
-      usedDenoiseOnnx: denoiseRes.usedNeural,
+      usedSpeechSepOnnx: false,
+      usedDenoiseOnnx: false,
     };
   }
 
@@ -1074,26 +1099,7 @@ export async function autoAnalyzeImportedAudio(
       ? voicedIdx.map((v) => v.idx)
       : rawFrames.map((_, idx) => idx);
 
-  // If speech_sep.onnx yielded 2 genuinely distinct streams, guarantee k >= 2
-  let minK = 1;
-  if (speechSepRaw?.usedNeural) {
-    let eA = 0;
-    let eB = 0;
-    let dot = 0;
-    const step = Math.max(1, Math.floor(len / 8000));
-    for (let i = 0; i < len; i += step) {
-      const a = speechSepRaw.streamA[i];
-      const b = speechSepRaw.streamB[i];
-      eA += a * a;
-      eB += b * b;
-      dot += a * b;
-    }
-    const corr = Math.abs(dot) / (Math.sqrt(eA * eB) + 1e-8);
-    if (eA > 1e-4 && eB > 1e-4 && corr < 0.85) {
-      minK = 2;
-    }
-  }
-
+  const minK = 1;
   const maxK = Math.min(6, Math.max(minK, Math.floor(trainIdx.length / 12)));
 
   const fitKMeans = (k: number) => {
@@ -1353,56 +1359,13 @@ export async function autoAnalyzeImportedAudio(
     erased: false,
   }));
 
-  // Align speech_sep.onnx separated streams (if available) to Personaje 1 & Personaje 2
-  let cachedNeuralStreams: Map<string, Float32Array> | null = null;
-  if (speechSepRaw?.usedNeural && autoSpeakers.length >= 1) {
-    const {streamA, streamB} = speechSepRaw;
-    const map = new Map<string, Float32Array>();
-    if (autoSpeakers.length >= 2) {
-      const s0 = autoSpeakers[0];
-      const s1 = autoSpeakers[1];
-      let s0A = 0;
-      let s0B = 0;
-      let s1A = 0;
-      let s1B = 0;
-      const stepSamples = Math.max(1, Math.round(sr * 0.01));
-      for (const pt of points) {
-        const start = Math.min(len - 1, Math.max(0, Math.round(pt.time * sr)));
-        const end = Math.min(len, start + stepSamples);
-        let eA = 0;
-        let eB = 0;
-        for (let i = start; i < end; i++) {
-          eA += streamA[i] * streamA[i];
-          eB += streamB[i] * streamB[i];
-        }
-        if (pt.speakerId === s0.id) {
-          s0A += eA;
-          s0B += eB;
-        } else if (pt.speakerId === s1.id) {
-          s1A += eA;
-          s1B += eB;
-        }
-      }
-      if (s0B + s1A > s0A + s1B) {
-        map.set(s0.id, streamB);
-        map.set(s1.id, streamA);
-      } else {
-        map.set(s0.id, streamA);
-        map.set(s1.id, streamB);
-      }
-    } else {
-      map.set(autoSpeakers[0].id, streamA);
-    }
-    cachedNeuralStreams = map;
-  }
-
   return {
     speakers: autoSpeakers,
     points,
-    cachedNeuralStreams,
+    cachedNeuralStreams: null,
     usedVadOnnx: Boolean(vadRes?.usedNeural),
-    usedSpeechSepOnnx: Boolean(speechSepRaw?.usedNeural),
-    usedDenoiseOnnx: denoiseRes.usedNeural,
+    usedSpeechSepOnnx: false,
+    usedDenoiseOnnx: false,
   };
 }
 
@@ -2167,6 +2130,7 @@ export async function renderCleanedAudioBuffer(
   options?: {
     targetSampleRate?: number;
     cachedNeuralStreams?: Map<string, Float32Array> | null;
+    skipNeuralDenoise?: boolean;
   },
 ): Promise<AudioBuffer> {
   const srcSr = sourceBuffer.sampleRate;
@@ -2191,9 +2155,9 @@ export async function renderCleanedAudioBuffer(
   const mono = new Float32Array(sourceBuffer.length);
   for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
 
-  // 1. Optional ONNX Neural Denoise (/api/media/denoise.onnx)
+  // 1. Optional ONNX Neural Denoise (/api/media/denoise.onnx) when enabled & not skipped during instant render
   let workingBuffer = sourceBuffer;
-  if (cleanup.deReverb || cleanup.windPop || cleanup.electricalHum) {
+  if (!options?.skipNeuralDenoise && (cleanup.deReverb || cleanup.windPop || cleanup.electricalHum)) {
     const denoiseRes = await runNeuralDenoise(mono, srcSr);
     if (denoiseRes.usedNeural) {
       const tempCtx = new OfflineAudioContext(
@@ -2213,22 +2177,12 @@ export async function renderCleanedAudioBuffer(
     }
   }
 
-  // Reuse pre-separated MossFormer2 streams from automatic import when available
+  // Reuse pre-separated MossFormer2 streams ONLY when refined on demand (never block UI render)
   const needsSpeakerSeparation = anySolo || anyMuted || anyGainChanged || anyErased || anyBinauralActive;
-  let neuralStreams: Map<string, Float32Array> | null =
+  const neuralStreams: Map<string, Float32Array> | null =
     options?.cachedNeuralStreams && options.cachedNeuralStreams.size > 0
       ? options.cachedNeuralStreams
       : null;
-  if (!neuralStreams && needsSpeakerSeparation && activeSpeakers.length > 0) {
-    const workMono = new Float32Array(workingBuffer.length);
-    const w0 = workingBuffer.getChannelData(0);
-    const w1 = workingBuffer.numberOfChannels > 1 ? workingBuffer.getChannelData(1) : w0;
-    for (let i = 0; i < workMono.length; i++) workMono[i] = 0.5 * (w0[i] + w1[i]);
-    const neuralSep = await runNeuralSpeechSeparation(workMono, srcSr, speakers, points);
-    if (neuralSep?.usedNeural && neuralSep.streamsBySpeakerId.size > 0) {
-      neuralStreams = neuralSep.streamsBySpeakerId;
-    }
-  }
 
   // Create shared post-filter master bus (5 rodaje cleaners + environment EQ + compressor)
   const busEntry = offline.createGain();
@@ -2568,6 +2522,7 @@ export async function renderIsolatedSpeakerBuffer(
   options?: {
     targetSampleRate?: number;
     cachedNeuralStreams?: Map<string, Float32Array> | null;
+    skipNeuralDenoise?: boolean;
   },
 ): Promise<AudioBuffer> {
   const isolatedSpeakers = speakers.map((sp) => ({
@@ -2599,6 +2554,7 @@ export async function renderAllSpeakerIsolatedBuffers(
   points: AudioPoint3D[],
   speakers: SpeakerCharacter[],
   cachedNeuralStreams?: Map<string, Float32Array> | null,
+  skipNeuralDenoise = true,
 ): Promise<Map<string, AudioBuffer>> {
   const entries = await Promise.all(
     speakers.map(async (sp) => {
@@ -2609,7 +2565,7 @@ export async function renderAllSpeakerIsolatedBuffers(
         cleanup,
         points,
         speakers,
-        {cachedNeuralStreams},
+        {cachedNeuralStreams, skipNeuralDenoise},
       );
       return [sp.id, buf] as const;
     }),

@@ -15,6 +15,14 @@ export const ONNX_EXECUTION_OPTIONS = {
   executionProviders: ['wasm'] as const,
 };
 
+/**
+ * Yields control back to the browser event loop so Chrome paints progress bars,
+ * handles clicks, and animates the 3DX sphere smoothly during WASM execution.
+ */
+export function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export type NeuralSlotKey = 'speech_sep' | 'denoise' | 'vad' | 'music_sep';
 
 export type NeuralEngineStatus = 'idle' | 'loading' | 'active' | 'local' | 'fallback';
@@ -235,7 +243,8 @@ export async function preloadNeuralSpeechSep(): Promise<boolean> {
 
 /**
  * Probes Cloudflare R2 /api/media/*.onnx endpoints without blocking the UI,
- * and kicks off immediate non-blocking background streaming preload of speech_sep.onnx.
+ * and preloads only the lightweight Silero VAD (2 MB) model while leaving
+ * heavy MossFormer2 (67 MB) ready on demand for overlap blocks.
  */
 export async function probeR2NeuralModels(): Promise<void> {
   if (typeof window === 'undefined') return;
@@ -244,14 +253,9 @@ export async function probeR2NeuralModels(): Promise<void> {
   probePromise = (async () => {
     await ensureOnnxRuntime();
 
-    // Prioritize MossFormer2 speech_sep.onnx: immediately start non-blocking background preload with progress
-    if (!localSessionOverrides.has('speech_sep')) {
-      void preloadNeuralSpeechSep();
-    }
-
-    const probeOnlyKeys: NeuralSlotKey[] = ['denoise', 'vad', 'music_sep'];
+    const allKeys: NeuralSlotKey[] = ['speech_sep', 'denoise', 'vad', 'music_sep'];
     await Promise.all(
-      probeOnlyKeys.map(async (key) => {
+      allKeys.map(async (key) => {
         if (localSessionOverrides.has(key)) return;
         const slot = telemetryState.slots[key];
         const controller = new AbortController();
@@ -268,8 +272,14 @@ export async function probeR2NeuralModels(): Promise<void> {
             updateSlotTelemetry(key, {
               status: 'active',
               source: 'r2',
-              detail: 'Listo en Cloudflare R2 (WASM)',
+              detail:
+                key === 'speech_sep'
+                  ? 'Listo en R2 (bajo demanda en overlaps)'
+                  : 'Listo en Cloudflare R2 (WASM)',
             });
+            if (key === 'vad') {
+              void getOrCreateSession('vad', 25000);
+            }
           } else {
             if (!localSessionOverrides.has(key) && (res.status === 404 || res.status === 503)) {
               sessionCache.set(key, Promise.resolve(null));
@@ -482,10 +492,12 @@ async function getOrCreateSession(
           totalMb: mb,
           detail: `Inicializando WASM (${mb} MB)...`,
         });
+        await yieldToUi();
 
         const session = await ort.InferenceSession.create(bytes, {
           executionProviders: ['wasm'],
         });
+        await yieldToUi();
         updateSlotTelemetry(slot, {
           status: 'active',
           source: 'r2',
@@ -703,17 +715,26 @@ function stitchSeparatedBlocksHann(
       zcrWeight1 += st1.energy;
     }
 
-    const hasPrev = bIdx > 0;
-    const hasNext = bIdx < blocks.length - 1;
-    const fadeInLen = hasPrev ? Math.min(overlapSamples, blk.validLen) : 0;
-    const fadeOutStart = hasNext ? Math.max(0, blk.validLen - overlapSamples) : blk.validLen;
+    // Only fade edges when adjacent blocks actually overlap in time
+    const prevBlk = bIdx > 0 ? blocks[bIdx - 1] : null;
+    const nextBlk = bIdx < blocks.length - 1 ? blocks[bIdx + 1] : null;
+    const prevOv =
+      prevBlk && blk.start < prevBlk.start + prevBlk.validLen
+        ? Math.min(overlapSamples, prevBlk.start + prevBlk.validLen - blk.start, blk.validLen)
+        : 0;
+    const nextOv =
+      nextBlk && nextBlk.start < blk.start + blk.validLen
+        ? Math.min(overlapSamples, blk.start + blk.validLen - nextBlk.start, blk.validLen)
+        : 0;
+    const fadeInLen = Math.max(0, prevOv);
+    const fadeOutStart = nextOv > 0 ? Math.max(0, blk.validLen - nextOv) : blk.validLen;
 
     for (let i = 0; i < blk.validLen; i++) {
       let w = 1;
       if (fadeInLen > 0 && i < fadeInLen) {
         w *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeInLen));
       }
-      if (hasNext && i >= fadeOutStart) {
+      if (nextOv > 0 && i >= fadeOutStart) {
         const tailIdx = i - fadeOutStart;
         const tailLen = Math.max(1, blk.validLen - fadeOutStart);
         w *= 0.5 * (1 + Math.cos((Math.PI * tailIdx) / tailLen));
@@ -735,18 +756,60 @@ function stitchSeparatedBlocksHann(
   return [out0, out1];
 }
 
+function buildOverlapCoverageMask(
+  totalSamples: number,
+  sr: number,
+  rangesSec: Array<{startSec: number; endSec: number}>,
+): Float32Array {
+  const mask = new Float32Array(totalSamples);
+  const fadeSamples = Math.max(1, Math.round(sr * 0.045)); // 45 ms smooth Hann transition
+
+  for (const r of rangesSec) {
+    const startIdx = Math.max(0, Math.floor(r.startSec * sr));
+    const endIdx = Math.min(totalSamples, Math.ceil(r.endSec * sr));
+    if (endIdx <= startIdx) continue;
+
+    const upEnd = Math.min(endIdx, startIdx + fadeSamples);
+    const upLen = Math.max(1, upEnd - startIdx);
+    for (let i = startIdx; i < upEnd; i++) {
+      const g = 0.5 * (1 - Math.cos((Math.PI * (i - startIdx)) / upLen));
+      if (g > mask[i]) mask[i] = g;
+    }
+
+    const downStart = Math.max(upEnd, endIdx - fadeSamples);
+    for (let i = upEnd; i < downStart; i++) {
+      mask[i] = 1;
+    }
+
+    const downLen = Math.max(1, endIdx - downStart);
+    for (let i = downStart; i < endIdx; i++) {
+      const g = 0.5 * (1 + Math.cos((Math.PI * (i - downStart)) / downLen));
+      if (g > mask[i]) mask[i] = g;
+    }
+  }
+
+  return mask;
+}
+
 /**
- * 1A. Raw Neural Speech Separation (/api/media/speech_sep.onnx — MossFormer2 SS 16K)
- * Runs immediately upon media import without requiring pre-configured speaker characters.
+ * 1A. Neural Speech Separation (/api/media/speech_sep.onnx — MossFormer2 SS 16K)
+ * Executes ONLY on detected overlap 4-second blocks when `overlapRangesSec` is passed,
+ * yielding the main thread (`setTimeout(resolve, 0)`) on every block iteration.
  */
 export async function runNeuralSpeechSeparationRaw(
   monoInput: Float32Array,
   sr: number,
-  options?: {waitIfLoadingMs?: number},
+  options?: {
+    waitIfLoadingMs?: number;
+    overlapRangesSec?: Array<{startSec: number; endSec: number}>;
+    onProgress?: (doneBlocks: number, totalBlocks: number, message: string) => void;
+  },
 ): Promise<{
   usedNeural: boolean;
   streamA: Float32Array;
   streamB: Float32Array;
+  processedMask?: Float32Array;
+  blocksProcessed: number;
 } | null> {
   let ctx: {ort: OrtModule; session: OrtSession} | null = null;
   const slotStatus = telemetryState.slots.speech_sep.status;
@@ -772,7 +835,21 @@ export async function runNeuralSpeechSeparationRaw(
 
   try {
     const mono16k = resampleFloat32(monoInput, sr, TARGET_SR);
-    const ranges = buildChunkRanges16k(mono16k.length, BLOCK_SAMPLES, OVERLAP_SAMPLES);
+    const allRanges = buildChunkRanges16k(mono16k.length, BLOCK_SAMPLES, OVERLAP_SAMPLES);
+    const overlapRanges = options?.overlapRangesSec;
+
+    const selectedRanges = overlapRanges
+      ? allRanges.filter((r) => {
+          const rStartSec = r.start / TARGET_SR;
+          const rEndSec = (r.start + r.validLen) / TARGET_SR;
+          return overlapRanges.some((ov) => ov.endSec > rStartSec && ov.startSec < rEndSec);
+        })
+      : allRanges;
+
+    if (selectedRanges.length === 0) {
+      return null;
+    }
+
     const inputName = session.inputNames[0] || 'mix';
     const blocks: Array<{
       start: number;
@@ -781,7 +858,18 @@ export async function runNeuralSpeechSeparationRaw(
       ch1: Float32Array;
     }> = [];
 
-    for (const range of ranges) {
+    for (let rIdx = 0; rIdx < selectedRanges.length; rIdx++) {
+      const range = selectedRanges[rIdx];
+      const pct = Math.round((rIdx / selectedRanges.length) * 100);
+      const msg = `MossFormer2 R2: bloque ${rIdx + 1}/${selectedRanges.length} (${pct}%)`;
+      updateSlotTelemetry('speech_sep', {
+        status: 'loading',
+        progressPct: pct,
+        detail: msg,
+      });
+      options?.onProgress?.(rIdx, selectedRanges.length, msg);
+      await yieldToUi();
+
       const blockData = new Float32Array(BLOCK_SAMPLES);
       blockData.set(mono16k.subarray(range.start, range.start + range.validLen));
 
@@ -789,6 +877,8 @@ export async function runNeuralSpeechSeparationRaw(
         [inputName]: new ort.Tensor('float32', blockData, [1, BLOCK_SAMPLES]),
       };
       const results = await session.run(feeds);
+      await yieldToUi();
+
       const outKeys = session.outputNames.length > 0 ? session.outputNames : Object.keys(results);
 
       const ch0 = new Float32Array(BLOCK_SAMPLES);
@@ -840,42 +930,73 @@ export async function runNeuralSpeechSeparationRaw(
       OVERLAP_SAMPLES,
     );
 
-    const streamA = resampleFloat32(stitched0, TARGET_SR, sr, monoInput.length);
-    const streamB = resampleFloat32(stitched1, TARGET_SR, sr, monoInput.length);
+    const streamARaw = resampleFloat32(stitched0, TARGET_SR, sr, monoInput.length);
+    const streamBRaw = resampleFloat32(stitched1, TARGET_SR, sr, monoInput.length);
 
-    // Validate that streams are finite and genuinely distinct before marking neural active
+    let processedMask: Float32Array | undefined;
+    let streamA = streamARaw;
+    let streamB = streamBRaw;
+
+    if (overlapRanges && overlapRanges.length > 0) {
+      processedMask = buildOverlapCoverageMask(monoInput.length, sr, overlapRanges);
+      streamA = new Float32Array(monoInput.length);
+      streamB = new Float32Array(monoInput.length);
+      for (let i = 0; i < monoInput.length; i++) {
+        const m = processedMask[i];
+        streamA[i] = streamARaw[i] * m + monoInput[i] * (1 - m);
+        streamB[i] = streamBRaw[i] * m + monoInput[i] * (1 - m);
+      }
+    }
+
+    // Validate finite separated outputs inside processed spans
     let eA = 0;
     let eB = 0;
     let dot = 0;
-    const step = Math.max(1, Math.floor(streamA.length / 4000));
-    for (let i = 0; i < streamA.length; i += step) {
-      const a = streamA[i];
-      const b = streamB[i];
+    const step = Math.max(1, Math.floor(streamARaw.length / 4000));
+    for (let i = 0; i < streamARaw.length; i += step) {
+      const a = streamARaw[i];
+      const b = streamBRaw[i];
       if (!Number.isFinite(a) || !Number.isFinite(b)) {
         throw new Error('Salida neuronal inválida');
       }
-      eA += a * a;
-      eB += b * b;
-      dot += a * b;
+      if (!processedMask || processedMask[i] > 0.25) {
+        eA += a * a;
+        eB += b * b;
+        dot += a * b;
+      }
     }
     const corr = Math.abs(dot) / (Math.sqrt(eA * eB) + 1e-8);
-    if ((eA < 1e-6 && eB < 1e-6) || corr > 0.94) {
+    if ((eA < 1e-6 && eB < 1e-6) || corr > 0.96) {
       updateSlotTelemetry('speech_sep', {
         status: 'fallback',
+        progressPct: undefined,
         detail: 'Canales sin separación neural · Respaldo DSP STFT',
       });
       return null;
     }
 
+    options?.onProgress?.(
+      selectedRanges.length,
+      selectedRanges.length,
+      `MossFormer2 R2 completado (${selectedRanges.length} bloques overlap)`,
+    );
     updateSlotTelemetry('speech_sep', {
       status: telemetryState.slots.speech_sep.source === 'local' ? 'local' : 'active',
-      detail: `${ranges.length} bloque(s) [1, 64000] @ 16kHz + Hann`,
+      progressPct: 100,
+      detail: `${selectedRanges.length} bloque(s) overlap [1, 64000] @ 16kHz`,
     });
 
-    return {usedNeural: true, streamA, streamB};
+    return {
+      usedNeural: true,
+      streamA,
+      streamB,
+      processedMask,
+      blocksProcessed: selectedRanges.length,
+    };
   } catch {
     updateSlotTelemetry('speech_sep', {
       status: 'fallback',
+      progressPct: undefined,
       detail: 'Respaldo DSP STFT activo',
     });
     return null;
@@ -883,21 +1004,31 @@ export async function runNeuralSpeechSeparationRaw(
 }
 
 /**
- * 1B. Neural Speech Separation aligned to discovered/existing SpeakerCharacter tracks
+ * 1B. Neural Speech Separation aligned to discovered/existing SpeakerCharacter tracks.
+ * Runs MossFormer2 strictly on `overlapRangesSec` (when provided) and preserves crisp 48kHz
+ * turn-gated signal outside overlaps.
  */
 export async function runNeuralSpeechSeparation(
   monoInput: Float32Array,
   sr: number,
   speakers: SpeakerCharacter[],
   points: AudioPoint3D[],
+  options?: {
+    overlapRangesSec?: Array<{startSec: number; endSec: number}>;
+    onProgress?: (doneBlocks: number, totalBlocks: number, message: string) => void;
+  },
 ): Promise<{
   usedNeural: boolean;
   streamsBySpeakerId: Map<string, Float32Array>;
+  blocksProcessed: number;
 } | null> {
-  const raw = await runNeuralSpeechSeparationRaw(monoInput, sr);
+  const raw = await runNeuralSpeechSeparationRaw(monoInput, sr, {
+    overlapRangesSec: options?.overlapRangesSec,
+    onProgress: options?.onProgress,
+  });
   if (!raw) return null;
 
-  const {streamA, streamB} = raw;
+  const {streamA, streamB, processedMask, blocksProcessed} = raw;
   const spk0 = speakers[0];
   const spk1 = speakers[1];
   const streamsBySpeakerId = new Map<string, Float32Array>();
@@ -912,6 +1043,7 @@ export async function runNeuralSpeechSeparation(
     for (const pt of points) {
       if (pt.erased) continue;
       const idx = Math.min(monoInput.length - 1, Math.max(0, Math.round(pt.time * sr)));
+      if (processedMask && processedMask[idx] < 0.25) continue;
       let eA = 0;
       let eB = 0;
       const end = Math.min(monoInput.length, idx + stepSamples);
@@ -941,7 +1073,7 @@ export async function runNeuralSpeechSeparation(
     streamsBySpeakerId.set(spk0.id, streamA);
   }
 
-  return {usedNeural: true, streamsBySpeakerId};
+  return {usedNeural: true, streamsBySpeakerId, blocksProcessed};
 }
 
 /**
@@ -1012,6 +1144,7 @@ export async function runNeuralDenoise(
           [inputName]: new ort.Tensor('float32', magTensor, [1, freqBins, framesPerPass]),
         };
         const res = await session.run(feeds);
+        await yieldToUi();
         const outData = res[session.outputNames[0]]?.data as Float32Array;
 
         for (let t = 0; t < count; t++) {
@@ -1063,6 +1196,7 @@ export async function runNeuralDenoise(
           [inputName]: new ort.Tensor('float32', chunk, shape),
         };
         const res = await session.run(feeds);
+        await yieldToUi();
         const outData = res[session.outputNames[0]]?.data as Float32Array;
         for (let i = 0; i < valid; i++) {
           const w = chunkSamples === mono16k.length ? 1 : win[i];
@@ -1123,6 +1257,9 @@ export async function runNeuralVad(
     let hBuf = new Float32Array(2 * 1 * 64);
     let cBuf = new Float32Array(2 * 1 * 64);
 
+    let lastYieldMs = performance.now();
+    const vadYieldStride = numFrames <= 140 ? 2 : Math.max(4, Math.ceil(numFrames / 90));
+
     for (let f = 0; f < numFrames; f++) {
       const start = f * FRAME_SAMPLES;
       const frame = new Float32Array(FRAME_SAMPLES);
@@ -1155,6 +1292,11 @@ export async function runNeuralVad(
       if (hKey && cKey && res.hn?.data && res.cn?.data) {
         hBuf = new Float32Array(res.hn.data as Float32Array);
         cBuf = new Float32Array(res.cn.data as Float32Array);
+      }
+
+      if ((f + 1) % vadYieldStride === 0 || performance.now() - lastYieldMs >= 10) {
+        await yieldToUi();
+        lastYieldMs = performance.now();
       }
     }
 
@@ -1344,7 +1486,9 @@ export async function runNeuralMusicSeparation(
       const feeds: Record<string, OrtTensor> = {
         [inputName]: new ort.Tensor('float32', inputData, [1, 4, dimF, dimT]),
       };
+      await yieldToUi();
       const res = await session.run(feeds);
+      await yieldToUi();
       const outData = res[session.outputNames[0]]?.data as Float32Array;
       if (!outData || outData.length < 4 * dimF * dimT) {
         throw new Error('Salida MDX-Net inesperada');

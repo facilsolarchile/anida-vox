@@ -1,4 +1,5 @@
 import {
+  buildChunkRanges16k,
   ensureOnnxRuntime,
   getNeuralTelemetrySnapshot,
   loadLocalOnnxModel,
@@ -17,6 +18,7 @@ export {
   autoAnalyzeImportedAudio,
   binauralSphericalToCartesian,
   computeGainReductionTelemetry,
+  computeOverlapBlockRangesSec,
   extractAudioPoints3D,
   extractAudioPoints3DWithNeural,
   extractVoiceFingerprintFromBuffer,
@@ -26,6 +28,7 @@ export {
   renderIsolatedSpeakerBuffer,
 } from '../audio/separationEngine';
 export {
+  buildChunkRanges16k,
   getNeuralTelemetrySnapshot,
   loadLocalOnnxModel,
   ONNX_EXECUTION_OPTIONS,

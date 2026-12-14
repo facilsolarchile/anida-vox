@@ -114,13 +114,18 @@ export function estimatePitchYin(
   minHz = 70,
   maxHz = 360,
 ): {f0: number; confidence: number} {
-  const n = frame.length;
-  const minTau = Math.max(2, Math.floor(sr / maxHz));
-  const maxTau = Math.min(Math.floor(n / 2) - 1, Math.floor(sr / minHz));
+  const step = sr > 32000 ? 2 : 1;
+  const effSr = sr / step;
+  const n = Math.floor(frame.length / step);
+  const minTau = Math.max(2, Math.floor(effSr / maxHz));
+  const maxTau = Math.min(Math.floor(n / 2) - 1, Math.floor(effSr / minHz));
   if (maxTau <= minTau) return {f0: 0, confidence: 0};
 
   let energy = 0;
-  for (let i = 0; i < n; i++) energy += frame[i] * frame[i];
+  for (let i = 0; i < n; i++) {
+    const s = frame[i * step];
+    energy += s * s;
+  }
   if (energy < 1e-6) return {f0: 0, confidence: 0};
 
   const diff = new Float32Array(maxTau + 1);
@@ -131,9 +136,17 @@ export function estimatePitchYin(
   for (let tau = 1; tau <= maxTau; tau++) {
     let sum = 0;
     const limit = n - tau;
-    for (let i = 0; i < limit; i++) {
-      const d = frame[i] - frame[i + tau];
-      sum += d * d;
+    if (step === 1) {
+      for (let i = 0; i < limit; i++) {
+        const d = frame[i] - frame[i + tau];
+        sum += d * d;
+      }
+    } else {
+      const tauOffset = tau * step;
+      for (let i = 0, idx = 0; i < limit; i++, idx += step) {
+        const d = frame[idx] - frame[idx + tauOffset];
+        sum += d * d;
+      }
     }
     diff[tau] = sum;
     runningSum += sum;
@@ -178,7 +191,7 @@ export function estimatePitchYin(
   }
 
   const confidence = Math.max(0, Math.min(1, 1 - cmndf[chosenTau]));
-  return {f0: sr / refinedTau, confidence};
+  return {f0: effSr / refinedTau, confidence};
 }
 
 /**

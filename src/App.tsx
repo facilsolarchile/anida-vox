@@ -52,7 +52,9 @@ import {
 import {
   audioBufferToWavBlob,
   autoAnalyzeImportedAudio,
+  buildChunkRanges16k,
   computeGainReductionTelemetry,
+  computeOverlapBlockRangesSec,
   createDemoMultispeakerBuffer,
   decodeMediaFileToAudioBuffer,
   extractAudioPoints3D,
@@ -164,6 +166,8 @@ export default function App() {
   const [onnxLoaderOpen, setOnnxLoaderOpen] = useState(false);
   const [onnxTargetSlot, setOnnxTargetSlot] = useState<NeuralSlotKey>('speech_sep');
   const [onnxLoadingLocal, setOnnxLoadingLocal] = useState(false);
+  const [refiningOverlaps, setRefiningOverlaps] = useState(false);
+  const [overlapRefineLabel, setOverlapRefineLabel] = useState('');
 
   // Fetch dynamic ANIDA Web & ANIDA 360 URLs + probe ONNX R2 models on mount
   useEffect(() => {
@@ -189,7 +193,7 @@ export default function App() {
     [speakers],
   );
 
-  const neuralAnalysisVersion = `${neuralTelemetry.slots.denoise.status}:${neuralTelemetry.slots.denoise.fileName || ''}|${neuralTelemetry.slots.vad.status}:${neuralTelemetry.slots.vad.fileName || ''}`;
+  const neuralAnalysisVersion = `${neuralTelemetry.slots.denoise.status === 'local' ? neuralTelemetry.slots.denoise.fileName || 'local' : 'r2'}|${neuralTelemetry.slots.vad.status === 'local' ? neuralTelemetry.slots.vad.fileName || 'local' : 'r2'}`;
 
   useEffect(() => {
     if (!originalBuffer) {
@@ -220,10 +224,8 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [originalBuffer, voicePrintSignature, neuralAnalysisVersion]);
 
-  const speechSepKey = `${neuralTelemetry.slots.speech_sep.status}:${neuralTelemetry.slots.speech_sep.fileName || ''}`;
-  const neuralSpeechVersion = `${speechSepKey}|${neuralTelemetry.slots.denoise.status}:${neuralTelemetry.slots.denoise.fileName || ''}`;
-
-  // Re-render cleaned Web Audio DSP / Neural / Studio Presence / Binaural HRTF buffer & per-speaker isolated buffers
+  // Re-render cleaned Web Audio DSP / Studio Presence / Binaural HRTF buffer & per-speaker isolated buffers
+  // (Uses MossFormer2 streams ONLY when refined on demand via "Refinar Overlaps con MossFormer2 R2")
   useEffect(() => {
     if (!originalBuffer) {
       setCleanedBuffer(null);
@@ -231,12 +233,10 @@ export default function App() {
       return;
     }
 
-    const speechSepReadyNow =
-      neuralTelemetry.slots.speech_sep.status === 'active' ||
-      neuralTelemetry.slots.speech_sep.status === 'local';
+    const speechSepKey = `${neuralTelemetry.slots.speech_sep.status}:${neuralTelemetry.slots.speech_sep.fileName || ''}`;
     if (speechSepKey !== lastSpeechSepKeyRef.current) {
       lastSpeechSepKeyRef.current = speechSepKey;
-      if (speechSepReadyNow) {
+      if (neuralTelemetry.slots.speech_sep.status === 'local') {
         cachedNeuralStreamsRef.current = null;
       }
     }
@@ -251,31 +251,6 @@ export default function App() {
     setProcessingDsp(true);
     const timer = window.setTimeout(async () => {
       try {
-        if (
-          speechSepReadyNow &&
-          !cachedNeuralStreamsRef.current &&
-          speakers.length > 0 &&
-          points.length > 0
-        ) {
-          const ch0 = originalBuffer.getChannelData(0);
-          const ch1 =
-            originalBuffer.numberOfChannels > 1 ? originalBuffer.getChannelData(1) : ch0;
-          const mono = new Float32Array(originalBuffer.length);
-          for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
-          const neuralSep = await runNeuralSpeechSeparation(
-            mono,
-            originalBuffer.sampleRate,
-            speakers,
-            points,
-          );
-          if (!cancelled && neuralSep?.usedNeural && neuralSep.streamsBySpeakerId.size > 0) {
-            cachedNeuralStreamsRef.current = neuralSep.streamsBySpeakerId;
-            setStatusNotice(
-              'speech_sep.onnx listo · Pistas actualizadas con separación neuronal MossFormer2 (source_0 / source_1).',
-            );
-          }
-        }
-
         const [buf, spMap] = await Promise.all([
           renderCleanedAudioBuffer(originalBuffer, environment, cleanup, points, speakers, {
             cachedNeuralStreams: cachedNeuralStreamsRef.current,
@@ -302,7 +277,7 @@ export default function App() {
       window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [originalBuffer, environment, cleanup, points, speakers, neuralSpeechVersion]);
+  }, [originalBuffer, environment, cleanup, points, speakers]);
 
   const gainTelemetry = useMemo(
     () => computeGainReductionTelemetry(originalBuffer, cleanedBuffer, speakers),
@@ -541,6 +516,7 @@ export default function App() {
         const [cleaned, isolatedMap] = await Promise.all([
           renderCleanedAudioBuffer(decoded, environment, cleanup, result.points, result.speakers, {
             cachedNeuralStreams: result.cachedNeuralStreams,
+            skipNeuralDenoise: true,
           }),
           renderAllSpeakerIsolatedBuffers(
             decoded,
@@ -549,6 +525,7 @@ export default function App() {
             result.points,
             result.speakers,
             result.cachedNeuralStreams,
+            true,
           ),
         ]);
         if (importJobIdRef.current !== jobId) return;
@@ -891,6 +868,90 @@ export default function App() {
   const handleSaveSession = () => {
     logMetric('Sesión Guardada 3DX', originalBuffer?.duration || 0);
     setStatusNotice('Sesión registrada en la bitácora académica ANIDA.');
+  };
+
+  const overlapRanges = useMemo(() => computeOverlapBlockRangesSec(points), [points]);
+  const overlapBlockCount = useMemo(() => {
+    if (!originalBuffer || overlapRanges.length === 0) return 0;
+    const total16k = Math.max(1, Math.round(originalBuffer.duration * 16000));
+    const ranges16k = buildChunkRanges16k(total16k, 64000, 16000);
+    return ranges16k.filter((r) => {
+      const rStart = r.start / 16000;
+      const rEnd = (r.start + r.validLen) / 16000;
+      return overlapRanges.some((ov) => ov.endSec > rStart && ov.startSec < rEnd);
+    }).length;
+  }, [originalBuffer, overlapRanges]);
+
+  const handleRefineOverlapsWithMossFormer2 = async () => {
+    if (!originalBuffer || speakers.length < 2 || refiningOverlaps) return;
+    if (overlapRanges.length === 0) {
+      setStatusNotice(
+        'No se detectaron superposiciones simultáneas; los turnos alternados ya operan en silencio total (0.0).',
+      );
+      return;
+    }
+
+    setRefiningOverlaps(true);
+    setOverlapRefineLabel(`Preparando ${overlapBlockCount} bloque(s) overlap...`);
+    setStatusNotice(
+      `Refinando ${overlapBlockCount} bloque(s) de superposición (4s) con MossFormer2 R2...`,
+    );
+
+    try {
+      const ch0 = originalBuffer.getChannelData(0);
+      const ch1 =
+        originalBuffer.numberOfChannels > 1 ? originalBuffer.getChannelData(1) : ch0;
+      const mono = new Float32Array(originalBuffer.length);
+      for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
+
+      const neuralSep = await runNeuralSpeechSeparation(
+        mono,
+        originalBuffer.sampleRate,
+        speakers,
+        points,
+        {
+          overlapRangesSec: overlapRanges,
+          onProgress: (done, total, msg) => {
+            setOverlapRefineLabel(
+              done < total ? `Bloque ${done + 1}/${total}` : 'Renderizando pistas...',
+            );
+            setStatusNotice(msg);
+          },
+        },
+      );
+
+      if (!neuralSep?.usedNeural || neuralSep.streamsBySpeakerId.size === 0) {
+        setStatusNotice(
+          'No se pudo obtener separación adicional de MossFormer2 R2; se mantiene máscara espectral STFT Wiener.',
+        );
+        return;
+      }
+
+      cachedNeuralStreamsRef.current = neuralSep.streamsBySpeakerId;
+      const [cleaned, isolatedMap] = await Promise.all([
+        renderCleanedAudioBuffer(originalBuffer, environment, cleanup, points, speakers, {
+          cachedNeuralStreams: neuralSep.streamsBySpeakerId,
+          skipNeuralDenoise: true,
+        }),
+        renderAllSpeakerIsolatedBuffers(
+          originalBuffer,
+          environment,
+          cleanup,
+          points,
+          speakers,
+          neuralSep.streamsBySpeakerId,
+          true,
+        ),
+      ]);
+      setCleanedBuffer(cleaned);
+      setSpeakerBuffers(isolatedMap);
+      setStatusNotice(
+        `Overlaps refinados con MossFormer2 R2 (${neuralSep.blocksProcessed} bloque(s) de 4s) · Turnos ajenos en silencio total (0.0).`,
+      );
+    } finally {
+      setRefiningOverlaps(false);
+      setOverlapRefineLabel('');
+    }
   };
 
   const handleUploadLocalOnnx = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1270,6 +1331,25 @@ export default function App() {
           </div>
 
           <div className="relative flex items-center gap-2">
+            {originalBuffer && speakers.length >= 2 && (
+              <button
+                type="button"
+                disabled={refiningOverlaps || processingDsp}
+                onClick={handleRefineOverlapsWithMossFormer2}
+                title="Ejecuta speech_sep.onnx (MossFormer2 R2) únicamente en los bloques de 4s donde dos voces hablan a la vez"
+                className="px-2.5 py-1 rounded-lg bg-[#1c232b] hover:bg-[#26303b] border border-[#c8a642]/50 text-[11px] font-semibold text-[#f5dfa0] flex items-center gap-1.5 cursor-pointer disabled:opacity-45 whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#c8a642]" />
+                <span>
+                  {refiningOverlaps
+                    ? overlapRefineLabel || 'Refinando Overlaps...'
+                    : overlapBlockCount > 0
+                      ? `Refinar Overlaps con MossFormer2 R2 (${overlapBlockCount})`
+                      : 'Refinar Overlaps con MossFormer2 R2'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setOnnxLoaderOpen((prev) => !prev)}
