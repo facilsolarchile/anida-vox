@@ -972,6 +972,7 @@ export interface AutoImportAnalysisResult {
   usedVadOnnx: boolean;
   usedSpeechSepOnnx: boolean;
   usedDenoiseOnnx: boolean;
+  vadProbabilities10ms?: Float32Array;
 }
 
 /**
@@ -1161,6 +1162,7 @@ export async function autoAnalyzeImportedAudio(
       usedVadOnnx: Boolean(vadRes?.usedNeural),
       usedSpeechSepOnnx: false,
       usedDenoiseOnnx: false,
+      vadProbabilities10ms: vadRes?.usedNeural ? vadRes.probabilities10ms : undefined,
     };
   }
 
@@ -1320,16 +1322,26 @@ export async function autoAnalyzeImportedAudio(
     bestModel.k,
   );
 
-  // Order clusters chronologically by first speech appearance -> Personaje 1, Personaje 2, ...
-  const firstAppearance = new Array<number>(bestModel.k).fill(Infinity);
+  // Order clusters by F0 (pitch) ascending: deeper voice (grave) -> Personaje 1, higher voice (aguda) -> Personaje 2
+  const clusterF0Sums = new Float64Array(bestModel.k);
+  const clusterF0Weights = new Float64Array(bestModel.k);
   for (let i = 0; i < smoothedAssign.length; i++) {
-    if (rawFrames[i].hasYinF0 && firstAppearance[smoothedAssign[i]] === Infinity) {
-      firstAppearance[smoothedAssign[i]] = i;
+    const p = rawFrames[i];
+    if (p.hasYinF0 && p.f0 >= 70 && p.f0 <= 380) {
+      const c = smoothedAssign[i];
+      const w = p.rms * p.voicedConf;
+      clusterF0Sums[c] += p.f0 * w;
+      clusterF0Weights[c] += w;
     }
   }
+  const avgClusterF0 = (c: number) =>
+    clusterF0Weights[c] > 0
+      ? clusterF0Sums[c] / clusterF0Weights[c]
+      : bestModel.centroids[c]?.f0 || 160;
+
   const activeClusters = Array.from({length: bestModel.k}, (_, c) => c)
     .filter((c) => smoothedAssign.some((a) => a === c))
-    .sort((a, b) => firstAppearance[a] - firstAppearance[b]);
+    .sort((a, b) => avgClusterF0(a) - avgClusterF0(b));
 
   const clusterToRank = new Map<number, number>();
   activeClusters.forEach((orig, rank) => clusterToRank.set(orig, rank));
@@ -1403,6 +1415,43 @@ export async function autoAnalyzeImportedAudio(
     };
   });
 
+  // Guarantee at least 2 speaker tracks so MossFormer2 neural sources can map to both Personaje 1 (grave) and Personaje 2 (aguda)
+  if (autoSpeakers.length === 1) {
+    const sp1 = autoSpeakers[0];
+    const isDeep = (sp1.voicePrint?.f0 || 160) < 165;
+    const complementaryF0 = isDeep ? 215 : 115;
+    const complementaryCentroid = isDeep ? 2200 : 1350;
+    autoSpeakers.push({
+      id: `spk-${baseId}-2`,
+      name: 'Personaje 2',
+      color: palette[1] || '#38bdf8',
+      muted: false,
+      solo: false,
+      gain: 1.0,
+      vocalSelectivity: 68,
+      otherTurnAttenuationDb: -60,
+      releaseMs: 20,
+      studioPresence: 0,
+      binaural: {
+        enabled: false,
+        azimuthDeg: azimuthPresets[1] || 28,
+        elevationDeg: 0,
+        distanceM: 1.5,
+      },
+      voicePrint: {
+        f0: complementaryF0,
+        centroid: complementaryCentroid,
+        formantRatio: 1.0,
+        formant1: isDeep ? 600 : 450,
+        formant2: isDeep ? 1800 : 1300,
+        spectralEnvelope: [],
+        mfcc: [],
+        sampleDuration: 0,
+        source: 'auto',
+      },
+    });
+  }
+
   // Assign points + detect genuine simultaneous harmonic overlaps across discovered speakers
   const speakerIds = smoothedAssign.map((c) => {
     const rank = clusterToRank.get(c) ?? 0;
@@ -1440,6 +1489,7 @@ export async function autoAnalyzeImportedAudio(
     usedVadOnnx: Boolean(vadRes?.usedNeural),
     usedSpeechSepOnnx: false,
     usedDenoiseOnnx: false,
+    vadProbabilities10ms: vadRes?.usedNeural ? vadRes.probabilities10ms : undefined,
   };
 }
 

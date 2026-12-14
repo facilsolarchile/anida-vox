@@ -702,47 +702,218 @@ export function buildChunkRanges16k(
   return ranges;
 }
 
-function quickZeroCrossingAndEnergy(buf: Float32Array): {energy: number; zcr: number} {
-  let e = 0;
+function analyzeBlockChannel(
+  samples: Float32Array,
+  validLen: number,
+  sr = 16000,
+): {energy: number; rms: number; f0: number; centroid: number; hasPitch: boolean} {
+  const len = Math.min(samples.length, validLen);
+  let sumSq = 0;
+  for (let i = 0; i < len; i++) sumSq += samples[i] * samples[i];
+  const rms = Math.sqrt(sumSq / Math.max(1, len));
+  if (rms < 0.0025) {
+    return {energy: sumSq, rms, f0: 0, centroid: 0, hasPitch: false};
+  }
+
+  const winSize = 1024;
+  let bestWinStart = 0;
+  let maxWinEnergy = 0;
+  const hop = 512;
+  for (let w = 0; w + winSize <= len; w += hop) {
+    let wEnergy = 0;
+    for (let i = 0; i < winSize; i++) {
+      const v = samples[w + i];
+      wEnergy += v * v;
+    }
+    if (wEnergy > maxWinEnergy) {
+      maxWinEnergy = wEnergy;
+      bestWinStart = w;
+    }
+  }
+
+  const minLag = Math.floor(sr / 380); // ~42 samples (380 Hz)
+  const maxLag = Math.floor(sr / 75);  // ~213 samples (75 Hz)
+  let bestLag = 0;
+  let maxAutoCorr = -Infinity;
+  let r0 = 0;
+  for (let i = 0; i < winSize - maxLag; i++) {
+    const s = samples[bestWinStart + i];
+    r0 += s * s;
+  }
+
+  if (r0 > 1e-5) {
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let rLag = 0;
+      for (let i = 0; i < winSize - maxLag; i++) {
+        rLag += samples[bestWinStart + i] * samples[bestWinStart + i + lag];
+      }
+      const norm = rLag / r0;
+      if (norm > maxAutoCorr) {
+        maxAutoCorr = norm;
+        bestLag = lag;
+      }
+    }
+  }
+
+  const f0 = bestLag > 0 && maxAutoCorr >= 0.28 ? sr / bestLag : 0;
+
   let zc = 0;
-  const step = Math.max(1, Math.floor(buf.length / 4000));
-  let prev = buf[0] || 0;
+  let highEnergy = 0;
+  let lowEnergy = 0;
+  for (let i = 1; i < len; i++) {
+    if ((samples[i] >= 0 && samples[i - 1] < 0) || (samples[i] < 0 && samples[i - 1] >= 0)) {
+      zc++;
+    }
+    const diff = samples[i] - samples[i - 1];
+    highEnergy += diff * diff;
+    lowEnergy += samples[i] * samples[i];
+  }
+  const zcr = zc / Math.max(1, len);
+  const centroid = 800 + zcr * 3600 + (highEnergy / Math.max(1e-6, lowEnergy)) * 400;
+
+  return {
+    energy: sumSq,
+    rms,
+    f0,
+    centroid,
+    hasPitch: f0 >= 70 && f0 <= 380,
+  };
+}
+
+function isBlockActiveSpeech(
+  mono16k: Float32Array,
+  start: number,
+  validLen: number,
+  vadProbs?: Float32Array,
+): boolean {
+  const step = Math.max(1, Math.floor(validLen / 2000));
+  let sumSq = 0;
   let count = 0;
-  for (let i = step; i < buf.length; i += step) {
-    const v = buf[i];
-    e += v * v;
-    if ((v >= 0 && prev < 0) || (v < 0 && prev >= 0)) zc++;
-    prev = v;
+  for (let i = 0; i < validLen; i += step) {
+    const s = mono16k[start + i];
+    sumSq += s * s;
     count++;
   }
-  return {
-    energy: e / Math.max(1, count),
-    zcr: zc / Math.max(1, count),
-  };
+  const rms = Math.sqrt(sumSq / Math.max(1, count));
+  if (rms < 0.002) return false;
+
+  if (vadProbs && vadProbs.length > 0) {
+    const startSec = start / 16000;
+    const endSec = (start + validLen) / 16000;
+    const vStart = Math.min(vadProbs.length - 1, Math.max(0, Math.floor(startSec / 0.01)));
+    const vEnd = Math.min(vadProbs.length, Math.ceil(endSec / 0.01));
+    let voiceFrames = 0;
+    for (let v = vStart; v < vEnd; v++) {
+      if (vadProbs[v] >= 0.12) voiceFrames++;
+    }
+    if (voiceFrames === 0 && rms < 0.008) return false;
+  }
+  return true;
+}
+
+export interface SpeakerVocalProfileRef {
+  refF0_0: number; // Personaje 1 (voz grave, lower F0)
+  refCentroid_0: number;
+  refF0_1: number; // Personaje 2 (voz aguda, higher F0)
+  refCentroid_1: number;
 }
 
 function stitchSeparatedBlocksHann(
   blocks: Array<{start: number; validLen: number; ch0: Float32Array; ch1: Float32Array}>,
   totalSamples16k: number,
   overlapSamples = 16000,
+  profiles?: SpeakerVocalProfileRef,
 ): [Float32Array, Float32Array] {
   const out0 = new Float32Array(totalSamples16k);
   const out1 = new Float32Array(totalSamples16k);
   const weightSum = new Float32Array(totalSamples16k);
 
-  let zcrSum0 = 0;
-  let zcrWeight0 = 0;
-  let zcrSum1 = 0;
-  let zcrWeight1 = 0;
+  const refF0_0 = profiles ? Math.min(profiles.refF0_0, profiles.refF0_1) : 125;
+  const refF0_1 = profiles ? Math.max(profiles.refF0_0, profiles.refF0_1) : 210;
+  const midPitch = (refF0_0 + refF0_1) / 2;
+  const refCentroid_0 = profiles?.refCentroid_0 || 1400;
+  const refCentroid_1 = profiles?.refCentroid_1 || 2200;
+  const midCentroid = (refCentroid_0 + refCentroid_1) / 2;
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
-    let s0 = blk.ch0;
-    let s1 = blk.ch1;
+    const a0 = analyzeBlockChannel(blk.ch0, blk.validLen, 16000);
+    const a1 = analyzeBlockChannel(blk.ch1, blk.validLen, 16000);
 
-    // Resolve permutation invariance across consecutive 4s blocks using correlation on 1s overlap,
-    // falling back to running speaker ZCR brightness profile if the 1s boundary is silent.
-    if (bIdx > 0) {
+    const eMax = Math.max(a0.energy, a1.energy);
+    const hasVoice0 = a0.energy > 1e-4 && a0.energy >= eMax * 0.05;
+    const hasVoice1 = a1.energy > 1e-4 && a1.energy >= eMax * 0.05;
+
+    let s0: Float32Array;
+    let s1: Float32Array;
+
+    if (hasVoice0 && hasVoice1) {
+      // Simultaneous overlap: route lower pitch to s0 (Personaje 1, grave) and higher pitch to s1 (Personaje 2, aguda)
+      if (a0.hasPitch && a1.hasPitch && Math.abs(a0.f0 - a1.f0) >= 12) {
+        if (a0.f0 <= a1.f0) {
+          s0 = blk.ch0;
+          s1 = blk.ch1;
+        } else {
+          s0 = blk.ch1;
+          s1 = blk.ch0;
+        }
+      } else if (a0.hasPitch && !a1.hasPitch) {
+        if (a0.f0 <= midPitch || Math.abs(a0.f0 - refF0_0) <= Math.abs(a0.f0 - refF0_1)) {
+          s0 = blk.ch0;
+          s1 = blk.ch1;
+        } else {
+          s0 = blk.ch1;
+          s1 = blk.ch0;
+        }
+      } else if (!a0.hasPitch && a1.hasPitch) {
+        if (a1.f0 <= midPitch || Math.abs(a1.f0 - refF0_0) <= Math.abs(a1.f0 - refF0_1)) {
+          s0 = blk.ch1;
+          s1 = blk.ch0;
+        } else {
+          s0 = blk.ch0;
+          s1 = blk.ch1;
+        }
+      } else {
+        if (a0.centroid <= a1.centroid) {
+          s0 = blk.ch0;
+          s1 = blk.ch1;
+        } else {
+          s0 = blk.ch1;
+          s1 = blk.ch0;
+        }
+      }
+    } else if (hasVoice0 && !hasVoice1) {
+      // Single speaker on ch0: determine whether it matches Personaje 1 (grave) or Personaje 2 (aguda)
+      const isP1 = a0.hasPitch
+        ? a0.f0 <= midPitch || Math.abs(a0.f0 - refF0_0) <= Math.abs(a0.f0 - refF0_1)
+        : a0.centroid <= midCentroid;
+      if (isP1) {
+        s0 = blk.ch0;
+        s1 = new Float32Array(blk.ch1.length);
+      } else {
+        s0 = new Float32Array(blk.ch0.length);
+        s1 = blk.ch0;
+      }
+    } else if (!hasVoice0 && hasVoice1) {
+      // Single speaker on ch1
+      const isP1 = a1.hasPitch
+        ? a1.f0 <= midPitch || Math.abs(a1.f0 - refF0_0) <= Math.abs(a1.f0 - refF0_1)
+        : a1.centroid <= midCentroid;
+      if (isP1) {
+        s0 = blk.ch1;
+        s1 = new Float32Array(blk.ch0.length);
+      } else {
+        s0 = new Float32Array(blk.ch1.length);
+        s1 = blk.ch1;
+      }
+    } else {
+      // Silence
+      s0 = new Float32Array(blk.ch0.length);
+      s1 = new Float32Array(blk.ch1.length);
+    }
+
+    // Resolve overlap correlation with previous block to ensure smooth continuity
+    if (bIdx > 0 && hasVoice0 && hasVoice1) {
       const ovEnd = Math.min(blk.validLen, overlapSamples);
       let sameCorr = 0;
       let swapCorr = 0;
@@ -753,47 +924,18 @@ function stitchSeparatedBlocksHann(
         if (w > 1e-6) {
           const prev0 = out0[gIdx] / w;
           const prev1 = out1[gIdx] / w;
-          ovEnergy += prev0 * prev0 + prev1 * prev1 + s0[i] * s0[i] + s1[i] * s1[i];
+          ovEnergy += prev0 * prev0 + prev1 * prev1;
           sameCorr += prev0 * s0[i] + prev1 * s1[i];
           swapCorr += prev0 * s1[i] + prev1 * s0[i];
         }
       }
-
-      if (ovEnergy > 0.02) {
-        if (swapCorr > sameCorr) {
-          s0 = blk.ch1;
-          s1 = blk.ch0;
-        }
-      } else if (zcrWeight0 > 0 && zcrWeight1 > 0) {
-        const refZcr0 = zcrSum0 / zcrWeight0;
-        const refZcr1 = zcrSum1 / zcrWeight1;
-        const st0 = quickZeroCrossingAndEnergy(s0);
-        const st1 = quickZeroCrossingAndEnergy(s1);
-        const sameCost =
-          (st0.energy > 1e-4 ? Math.abs(st0.zcr - refZcr0) : 0) +
-          (st1.energy > 1e-4 ? Math.abs(st1.zcr - refZcr1) : 0);
-        const swapCost =
-          (st1.energy > 1e-4 ? Math.abs(st1.zcr - refZcr0) : 0) +
-          (st0.energy > 1e-4 ? Math.abs(st0.zcr - refZcr1) : 0);
-        if (swapCost + 0.015 < sameCost) {
-          s0 = blk.ch1;
-          s1 = blk.ch0;
-        }
+      if (ovEnergy > 0.05 && swapCorr > sameCorr * 1.5) {
+        const tmp = s0;
+        s0 = s1;
+        s1 = tmp;
       }
     }
 
-    const st0 = quickZeroCrossingAndEnergy(s0);
-    const st1 = quickZeroCrossingAndEnergy(s1);
-    if (st0.energy > 1e-4) {
-      zcrSum0 += st0.zcr * st0.energy;
-      zcrWeight0 += st0.energy;
-    }
-    if (st1.energy > 1e-4) {
-      zcrSum1 += st1.zcr * st1.energy;
-      zcrWeight1 += st1.energy;
-    }
-
-    // Only fade edges when adjacent blocks actually overlap in time
     const prevBlk = bIdx > 0 ? blocks[bIdx - 1] : null;
     const nextBlk = bIdx < blocks.length - 1 ? blocks[bIdx + 1] : null;
     const prevOv =
@@ -834,59 +976,27 @@ function stitchSeparatedBlocksHann(
   return [out0, out1];
 }
 
-function buildOverlapCoverageMask(
-  totalSamples: number,
-  sr: number,
-  rangesSec: Array<{startSec: number; endSec: number}>,
-): Float32Array {
-  const mask = new Float32Array(totalSamples);
-  const fadeSamples = Math.max(1, Math.round(sr * 0.045)); // 45 ms smooth Hann transition
-
-  for (const r of rangesSec) {
-    const startIdx = Math.max(0, Math.floor(r.startSec * sr));
-    const endIdx = Math.min(totalSamples, Math.ceil(r.endSec * sr));
-    if (endIdx <= startIdx) continue;
-
-    const upEnd = Math.min(endIdx, startIdx + fadeSamples);
-    const upLen = Math.max(1, upEnd - startIdx);
-    for (let i = startIdx; i < upEnd; i++) {
-      const g = 0.5 * (1 - Math.cos((Math.PI * (i - startIdx)) / upLen));
-      if (g > mask[i]) mask[i] = g;
-    }
-
-    const downStart = Math.max(upEnd, endIdx - fadeSamples);
-    for (let i = upEnd; i < downStart; i++) {
-      mask[i] = 1;
-    }
-
-    const downLen = Math.max(1, endIdx - downStart);
-    for (let i = downStart; i < endIdx; i++) {
-      const g = 0.5 * (1 + Math.cos((Math.PI * (i - downStart)) / downLen));
-      if (g > mask[i]) mask[i] = g;
-    }
-  }
-
-  return mask;
+export interface SpeechSepRawOptions {
+  waitIfLoadingMs?: number;
+  vadProbabilities10ms?: Float32Array;
+  vocalProfiles?: SpeakerVocalProfileRef;
+  overlapRangesSec?: Array<{startSec: number; endSec: number}>;
+  onProgress?: (doneBlocks: number, totalBlocks: number, message: string) => void;
 }
 
 /**
- * 1A. Neural Speech Separation (/api/media/speech_sep.onnx — MossFormer2 SS 16K)
- * Executes ONLY on detected overlap 4-second blocks when `overlapRangesSec` is passed,
- * yielding the main thread (`setTimeout(resolve, 0)`) on every block iteration.
+ * 1A. Autonomous Universal Neural Speech Separation (/api/media/speech_sep.onnx — MossFormer2 SS 16K)
+ * Processes all 4-second blocks containing active voice without heuristic gating,
+ * yielding to UI between blocks and resolving speaker identity automatically.
  */
 export async function runNeuralSpeechSeparationRaw(
   monoInput: Float32Array,
   sr: number,
-  options?: {
-    waitIfLoadingMs?: number;
-    overlapRangesSec?: Array<{startSec: number; endSec: number}>;
-    onProgress?: (doneBlocks: number, totalBlocks: number, message: string) => void;
-  },
+  options?: SpeechSepRawOptions,
 ): Promise<{
   usedNeural: boolean;
   streamA: Float32Array;
   streamB: Float32Array;
-  processedMask?: Float32Array;
   blocksProcessed: number;
 } | null> {
   let ctx: {ort: OrtModule; session: OrtSession} | null = null;
@@ -914,15 +1024,12 @@ export async function runNeuralSpeechSeparationRaw(
   try {
     const mono16k = resampleFloat32(monoInput, sr, TARGET_SR);
     const allRanges = buildChunkRanges16k(mono16k.length, BLOCK_SAMPLES, OVERLAP_SAMPLES);
-    const overlapRanges = options?.overlapRangesSec;
+    const vadProbs = options?.vadProbabilities10ms;
 
-    const selectedRanges = overlapRanges
-      ? allRanges.filter((r) => {
-          const rStartSec = r.start / TARGET_SR;
-          const rEndSec = (r.start + r.validLen) / TARGET_SR;
-          return overlapRanges.some((ov) => ov.endSec > rStartSec && ov.startSec < rEndSec);
-        })
-      : allRanges;
+    // Detect all 4-second blocks containing active human speech (discarding only pure silence)
+    const selectedRanges = allRanges.filter((r) =>
+      isBlockActiveSpeech(mono16k, r.start, r.validLen, vadProbs),
+    );
 
     if (selectedRanges.length === 0) {
       return null;
@@ -938,8 +1045,8 @@ export async function runNeuralSpeechSeparationRaw(
 
     for (let rIdx = 0; rIdx < selectedRanges.length; rIdx++) {
       const range = selectedRanges[rIdx];
-      const pct = Math.round((rIdx / selectedRanges.length) * 100);
-      const msg = `MossFormer2 R2: bloque ${rIdx + 1}/${selectedRanges.length} (${pct}%)`;
+      const pct = Math.round(((rIdx + 1) / selectedRanges.length) * 100);
+      const msg = `Separando voces con MossFormer2 R2: bloque ${rIdx + 1} de ${selectedRanges.length} (${pct}%)...`;
       updateSlotTelemetry('speech_sep', {
         status: 'loading',
         progressPct: pct,
@@ -951,7 +1058,7 @@ export async function runNeuralSpeechSeparationRaw(
       const blockData = new Float32Array(BLOCK_SAMPLES);
       blockData.set(mono16k.subarray(range.start, range.start + range.validLen));
 
-       await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 20));
       let evaluatedResults: Record<string, {data: Float32Array; dims: readonly number[]}> | null = null;
       try {
         evaluatedResults = await runWorkerInference(
@@ -961,7 +1068,7 @@ export async function runNeuralSpeechSeparationRaw(
           [1, BLOCK_SAMPLES],
         );
       } catch (err) {
-        console.warn('[ANIDA MossFormer2]', err);
+        console.warn('[ANIDA MossFormer2 Worker]', err);
         evaluatedResults = null;
       }
 
@@ -979,11 +1086,11 @@ export async function runNeuralSpeechSeparationRaw(
             };
           }
         } catch (err) {
-          console.warn('[ANIDA MossFormer2]', err);
+          console.warn('[ANIDA MossFormer2 Main]', err);
           throw err;
         }
       }
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 20));
 
       const outNames = session.outputNames.length > 0 ? session.outputNames : Object.keys(evaluatedResults);
       const ch0 = new Float32Array(BLOCK_SAMPLES);
@@ -1026,69 +1133,27 @@ export async function runNeuralSpeechSeparationRaw(
       blocks,
       mono16k.length,
       OVERLAP_SAMPLES,
+      options?.vocalProfiles,
     );
 
-    const streamARaw = resampleFloat32(stitched0, TARGET_SR, sr, monoInput.length);
-    const streamBRaw = resampleFloat32(stitched1, TARGET_SR, sr, monoInput.length);
-
-    let processedMask: Float32Array | undefined;
-    let streamA = streamARaw;
-    let streamB = streamBRaw;
-
-    if (overlapRanges && overlapRanges.length > 0) {
-      processedMask = buildOverlapCoverageMask(monoInput.length, sr, overlapRanges);
-      streamA = new Float32Array(monoInput.length);
-      streamB = new Float32Array(monoInput.length);
-      for (let i = 0; i < monoInput.length; i++) {
-        const m = processedMask[i];
-        streamA[i] = streamARaw[i] * m + monoInput[i] * (1 - m);
-        streamB[i] = streamBRaw[i] * m + monoInput[i] * (1 - m);
-      }
-    }
-
-    // Validate finite separated outputs inside processed spans
-    let eA = 0;
-    let eB = 0;
-    let dot = 0;
-    const step = Math.max(1, Math.floor(streamARaw.length / 4000));
-    for (let i = 0; i < streamARaw.length; i += step) {
-      const a = streamARaw[i];
-      const b = streamBRaw[i];
-      if (!Number.isFinite(a) || !Number.isFinite(b)) {
-        throw new Error('Salida neuronal inválida');
-      }
-      if (!processedMask || processedMask[i] > 0.25) {
-        eA += a * a;
-        eB += b * b;
-        dot += a * b;
-      }
-    }
-    const corr = Math.abs(dot) / (Math.sqrt(eA * eB) + 1e-8);
-    if ((eA < 1e-6 && eB < 1e-6) || corr > 0.96) {
-      updateSlotTelemetry('speech_sep', {
-        status: 'fallback',
-        progressPct: undefined,
-        detail: 'Canales sin separación neural · Respaldo DSP STFT',
-      });
-      return null;
-    }
+    const streamA = resampleFloat32(stitched0, TARGET_SR, sr, monoInput.length);
+    const streamB = resampleFloat32(stitched1, TARGET_SR, sr, monoInput.length);
 
     options?.onProgress?.(
       selectedRanges.length,
       selectedRanges.length,
-      `MossFormer2 R2 completado (${selectedRanges.length} bloques overlap)`,
+      `Separando voces con MossFormer2 R2: bloque ${selectedRanges.length} de ${selectedRanges.length} (100%)...`,
     );
     updateSlotTelemetry('speech_sep', {
       status: telemetryState.slots.speech_sep.source === 'local' ? 'local' : 'active',
       progressPct: 100,
-      detail: `${selectedRanges.length} bloque(s) overlap [1, 64000] @ 16kHz`,
+      detail: `${selectedRanges.length} bloque(s) procesados @ 16kHz`,
     });
 
     return {
       usedNeural: true,
       streamA,
       streamB,
-      processedMask,
       blocksProcessed: selectedRanges.length,
     };
   } catch (err) {
@@ -1103,9 +1168,9 @@ export async function runNeuralSpeechSeparationRaw(
 }
 
 /**
- * 1B. Neural Speech Separation aligned to discovered/existing SpeakerCharacter tracks.
- * Runs MossFormer2 strictly on `overlapRangesSec` (when provided) and preserves crisp 48kHz
- * turn-gated signal outside overlaps.
+ * 1B. Autonomous Universal Neural Speech Separation mapped to SpeakerCharacter tracks.
+ * Resolves identity so Personaje 1 always receives the deeper voice (grave) and Personaje 2
+ * receives the higher voice (aguda), with full clean isolation across turns and overlaps.
  */
 export async function runNeuralSpeechSeparation(
   monoInput: Float32Array,
@@ -1113,6 +1178,7 @@ export async function runNeuralSpeechSeparation(
   speakers: SpeakerCharacter[],
   points: AudioPoint3D[],
   options?: {
+    vadProbabilities10ms?: Float32Array;
     overlapRangesSec?: Array<{startSec: number; endSec: number}>;
     onProgress?: (doneBlocks: number, totalBlocks: number, message: string) => void;
   },
@@ -1121,52 +1187,36 @@ export async function runNeuralSpeechSeparation(
   streamsBySpeakerId: Map<string, Float32Array>;
   blocksProcessed: number;
 } | null> {
+  const spk0 = speakers[0];
+  const spk1 = speakers[1];
+  const f0_0 = spk0?.voicePrint?.f0 || 125;
+  const f0_1 = spk1?.voicePrint?.f0 || 210;
+  const c0 = spk0?.voicePrint?.centroid || 1400;
+  const c1 = spk1?.voicePrint?.centroid || 2200;
+
+  const vocalProfiles: SpeakerVocalProfileRef = {
+    refF0_0: Math.min(f0_0, f0_1), // Personaje 1: voz grave
+    refCentroid_0: Math.min(c0, c1),
+    refF0_1: Math.max(f0_0, f0_1), // Personaje 2: voz aguda
+    refCentroid_1: Math.max(c0, c1),
+  };
+
   const raw = await runNeuralSpeechSeparationRaw(monoInput, sr, {
+    vadProbabilities10ms: options?.vadProbabilities10ms,
+    vocalProfiles,
     overlapRangesSec: options?.overlapRangesSec,
     onProgress: options?.onProgress,
   });
   if (!raw) return null;
 
-  const {streamA, streamB, processedMask, blocksProcessed} = raw;
-  const spk0 = speakers[0];
-  const spk1 = speakers[1];
+  const {streamA, streamB, blocksProcessed} = raw;
   const streamsBySpeakerId = new Map<string, Float32Array>();
 
   if (spk0 && spk1) {
-    let spk0OnA = 0;
-    let spk0OnB = 0;
-    let spk1OnA = 0;
-    let spk1OnB = 0;
-    const stepSamples = Math.max(1, Math.round(sr * 0.01));
-
-    for (const pt of points) {
-      if (pt.erased) continue;
-      const idx = Math.min(monoInput.length - 1, Math.max(0, Math.round(pt.time * sr)));
-      if (processedMask && processedMask[idx] < 0.25) continue;
-      let eA = 0;
-      let eB = 0;
-      const end = Math.min(monoInput.length, idx + stepSamples);
-      for (let i = idx; i < end; i++) {
-        eA += streamA[i] * streamA[i];
-        eB += streamB[i] * streamB[i];
-      }
-      if (pt.speakerId === spk0.id) {
-        spk0OnA += eA;
-        spk0OnB += eB;
-      } else if (pt.speakerId === spk1.id) {
-        spk1OnA += eA;
-        spk1OnB += eB;
-      }
-    }
-
-    const alignScoreDirect = spk0OnA + spk1OnB;
-    const alignScoreSwapped = spk0OnB + spk1OnA;
-    if (alignScoreSwapped > alignScoreDirect) {
-      streamsBySpeakerId.set(spk0.id, streamB);
-      streamsBySpeakerId.set(spk1.id, streamA);
-    } else {
-      streamsBySpeakerId.set(spk0.id, streamA);
-      streamsBySpeakerId.set(spk1.id, streamB);
+    streamsBySpeakerId.set(spk0.id, streamA);
+    streamsBySpeakerId.set(spk1.id, streamB);
+    for (let i = 2; i < speakers.length; i++) {
+      streamsBySpeakerId.set(speakers[i].id, new Float32Array(monoInput.length));
     }
   } else if (spk0) {
     streamsBySpeakerId.set(spk0.id, streamA);

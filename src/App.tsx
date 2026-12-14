@@ -562,19 +562,17 @@ export default function App() {
           `${result.speakers.length} ${result.speakers.length === 1 ? 'personaje detectado' : 'personajes detectados'} (${enginesUsed}) · Listos para aislar y exportar.`,
         );
 
-        // Automatic non-blocking background MossFormer2 R2 refinement strictly on overlap blocks
-        const autoOverlaps = computeOverlapBlockRangesSec(result.points);
+        // Automatic universal background MossFormer2 R2 speech separation across active speech blocks
         const speechSepSlot = getNeuralTelemetrySnapshot().slots.speech_sep;
         if (
           !result.usedSpeechSepOnnx &&
           result.speakers.length >= 2 &&
-          autoOverlaps.length > 0 &&
           speechSepSlot.status !== 'fallback'
         ) {
           void (async () => {
             if (importJobIdRef.current !== jobId) return;
             setRefiningOverlaps(true);
-            setOverlapRefineLabel('MossFormer2 R2 (auto)...');
+            setOverlapRefineLabel('MossFormer2 R2...');
             try {
               const ch0 = decoded.getChannelData(0);
               const ch1 =
@@ -588,7 +586,7 @@ export default function App() {
                 result.speakers,
                 result.points,
                 {
-                  overlapRangesSec: autoOverlaps,
+                  vadProbabilities10ms: result.vadProbabilities10ms,
                   onProgress: (done, total, msg) => {
                     if (importJobIdRef.current !== jobId) return;
                     setOverlapRefineLabel(
@@ -628,7 +626,7 @@ export default function App() {
               setCleanedBuffer(refinedCleaned);
               setSpeakerBuffers(refinedIsolated);
               setStatusNotice(
-                `Overlaps separados automáticamente con MossFormer2 R2 (${neuralSep.blocksProcessed} bloque(s) de 4s) · Turnos en silencio 0.0.`,
+                `Pistas separadas con MossFormer2 R2 (${neuralSep.blocksProcessed} bloques) · Personaje 1 (grave) y Personaje 2 (aguda) listos.`,
               );
             } finally {
               if (importJobIdRef.current === jobId) {
@@ -997,31 +995,13 @@ export default function App() {
   );
 
   const overlapRanges = useMemo(() => computeOverlapBlockRangesSec(points), [points]);
-  const overlapBlockCount = useMemo(() => {
-    if (!originalBuffer || overlapRanges.length === 0) return 0;
-    const total16k = Math.max(1, Math.round(originalBuffer.duration * 16000));
-    const ranges16k = buildChunkRanges16k(total16k, 64000, 16000);
-    return ranges16k.filter((r) => {
-      const rStart = r.start / 16000;
-      const rEnd = (r.start + r.validLen) / 16000;
-      return overlapRanges.some((ov) => ov.endSec > rStart && ov.startSec < rEnd);
-    }).length;
-  }, [originalBuffer, overlapRanges]);
 
   const handleRefineOverlapsWithMossFormer2 = async () => {
     if (!originalBuffer || speakers.length < 2 || refiningOverlaps) return;
-    if (overlapRanges.length === 0) {
-      setStatusNotice(
-        'No se detectaron superposiciones simultáneas; los turnos alternados ya operan en silencio total (0.0).',
-      );
-      return;
-    }
 
     setRefiningOverlaps(true);
-    setOverlapRefineLabel(`Preparando ${overlapBlockCount} bloque(s) overlap...`);
-    setStatusNotice(
-      `Refinando ${overlapBlockCount} bloque(s) de superposición (4s) con MossFormer2 R2...`,
-    );
+    setOverlapRefineLabel('MossFormer2 R2...');
+    setStatusNotice('Iniciando separación de voces con MossFormer2 R2...');
 
     try {
       const ch0 = originalBuffer.getChannelData(0);
@@ -1036,7 +1016,6 @@ export default function App() {
         speakers,
         points,
         {
-          overlapRangesSec: overlapRanges,
           onProgress: (done, total, msg) => {
             setOverlapRefineLabel(
               done < total ? `Bloque ${done + 1}/${total}` : 'Renderizando pistas...',
@@ -1048,7 +1027,7 @@ export default function App() {
 
       if (!neuralSep?.usedNeural || neuralSep.streamsBySpeakerId.size === 0) {
         setStatusNotice(
-          'No se pudo obtener separación adicional de MossFormer2 R2; se mantiene máscara espectral STFT Wiener.',
+          'No se pudo obtener separación de MossFormer2 R2; se mantiene máscara espectral STFT Wiener.',
         );
         return;
       }
@@ -1462,16 +1441,14 @@ export default function App() {
                 type="button"
                 disabled={refiningOverlaps || processingDsp}
                 onClick={handleRefineOverlapsWithMossFormer2}
-                title="Ejecuta speech_sep.onnx (MossFormer2 R2) únicamente en los bloques de 4s donde dos voces hablan a la vez"
+                title="Separa todas las voces automáticamente utilizando MossFormer2 R2 en Web Worker"
                 className="px-2.5 py-1 rounded-lg bg-[#1c232b] hover:bg-[#26303b] border border-[#c8a642]/50 text-[11px] font-semibold text-[#f5dfa0] flex items-center gap-1.5 cursor-pointer disabled:opacity-45 whitespace-nowrap"
               >
                 <Sparkles className="w-3.5 h-3.5 text-[#c8a642]" />
                 <span>
                   {refiningOverlaps
-                    ? overlapRefineLabel || 'Refinando Overlaps...'
-                    : overlapBlockCount > 0
-                      ? `Refinar Overlaps con MossFormer2 R2 (${overlapBlockCount})`
-                      : 'Refinar Overlaps con MossFormer2 R2'}
+                    ? overlapRefineLabel || 'Separando voces con IA...'
+                    : 'Reprocesar Pistas con IA'}
                 </span>
               </button>
             )}
