@@ -203,13 +203,36 @@ async function verifyPasswordPbkdf2(password: string, stored: string): Promise<b
   return constantTimeEqual(new Uint8Array(bits), expected);
 }
 
-const EPHEMERAL_SECRET = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+let cachedEphemeralSecret: string | null = null;
 
 async function getSigningKey(env: Env): Promise<CryptoKey> {
-  const secret =
-    env.SESSION_SECRET && env.SESSION_SECRET.length >= 16
-      ? env.SESSION_SECRET
-      : EPHEMERAL_SECRET;
+  let secret = env.SESSION_SECRET && env.SESSION_SECRET.length >= 16 ? env.SESSION_SECRET : '';
+  if (!secret) {
+    if (!cachedEphemeralSecret) {
+      try {
+        const row = await env.DB.prepare('SELECT valor_hash FROM admin_config WHERE clave = ?')
+          .bind('session_secret')
+          .first<{valor_hash: string}>();
+        if (row?.valor_hash) {
+          cachedEphemeralSecret = row.valor_hash;
+        } else {
+          const generated = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+          await env.DB.prepare(
+            `INSERT OR IGNORE INTO admin_config (clave, valor_hash, actualizado_en) VALUES (?, ?, datetime('now'))`,
+          )
+            .bind('session_secret', generated)
+            .run();
+          const saved = await env.DB.prepare('SELECT valor_hash FROM admin_config WHERE clave = ?')
+            .bind('session_secret')
+            .first<{valor_hash: string}>();
+          cachedEphemeralSecret = saved?.valor_hash || generated;
+        }
+      } catch {
+        cachedEphemeralSecret = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+      }
+    }
+    secret = cachedEphemeralSecret;
+  }
   return crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(secret),
