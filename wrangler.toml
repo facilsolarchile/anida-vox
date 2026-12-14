@@ -10,7 +10,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "anida-vox-db"
-database_id = "9734708d-e020-4b5c-890f-c1cc5c6a09b6"
+database_id = "8734708d-e020-4b5c-890f-c1cc5c6a09b6"
 
 [[r2_buckets]]
 binding = "BUCKET"
