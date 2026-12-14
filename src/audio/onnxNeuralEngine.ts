@@ -62,12 +62,13 @@ async function runWorkerInference(
   const worker = getSharedOnnxWorker();
   if (!worker) return null;
 
+  const copyData = new Float32Array(inputData);
   const id = `w_req_${++workerReqSeq}`;
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
       workerPromises.delete(id);
       reject(new Error('Worker timeout'));
-    }, 60000);
+    }, 45000);
 
     workerPromises.set(id, {
       resolve: (res) => {
@@ -87,10 +88,10 @@ async function runWorkerInference(
           type: 'run',
           slot,
           r2Url,
-          inputData,
+          inputData: copyData,
           shape,
         },
-        [inputData.buffer],
+        [copyData.buffer],
       );
     } catch (err) {
       workerPromises.delete(id);

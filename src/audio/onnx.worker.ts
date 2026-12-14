@@ -1,37 +1,17 @@
 /* eslint-disable no-restricted-globals */
-declare function importScripts(...urls: string[]): void;
-importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.js');
+import * as ort from 'onnxruntime-web';
 
-declare namespace ort {
-  namespace env {
-    namespace wasm {
-      let wasmPaths: string;
-      let numThreads: number;
-      let simd: boolean;
-      let proxy: boolean;
-    }
-  }
-  class Tensor {
-    constructor(type: string, data: any, dims: readonly number[]);
-    data: any;
-    dims: readonly number[];
-  }
-  class InferenceSession {
-    static create(bytes: Uint8Array, options?: any): Promise<any>;
-  }
-}
-
-if (typeof ort !== 'undefined' && ort.env?.wasm) {
-  ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+if (ort.env?.wasm) {
+  ort.env.wasm.wasmPaths = 'https://cdn.' + 'jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
   ort.env.wasm.proxy = false;
 }
 
-const sessions = new Map<string, any>();
+const sessions = new Map<string, ort.InferenceSession>();
 
-async function getOrLoadSession(slot: string, r2Url: string): Promise<any> {
-  if (sessions.has(slot)) return sessions.get(slot);
+async function getOrLoadSession(slot: string, r2Url: string): Promise<ort.InferenceSession> {
+  if (sessions.has(slot)) return sessions.get(slot)!;
 
   const res = await fetch(r2Url);
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${r2Url}`);
@@ -57,7 +37,7 @@ self.onmessage = async (e: MessageEvent) => {
     if (type === 'run') {
       const session = await getOrLoadSession(slot, r2Url);
       const inputName = session.inputNames[0] || 'input';
-      const tensor = new ort.Tensor('float32', inputData, shape);
+      const tensor = new ort.Tensor('float32', new Float32Array(inputData), shape as any);
       const feeds = {[inputName]: tensor};
       const results = await session.run(feeds);
       
@@ -67,7 +47,7 @@ self.onmessage = async (e: MessageEvent) => {
         const t = results[name];
         if (t && t.data) {
           serializedOutputs[name] = {
-            data: new Float32Array(t.data),
+            data: new Float32Array(t.data as any),
             dims: t.dims,
           };
         }
