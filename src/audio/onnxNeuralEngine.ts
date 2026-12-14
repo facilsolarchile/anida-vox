@@ -702,82 +702,286 @@ export function buildChunkRanges16k(
   return ranges;
 }
 
-function analyzeBlockChannel(
+const SAFE_LIMITER_CEILING = 0.84; // -1.5 dBFS
+const SAFE_LIMITER_KNEE_START = 0.68; // -3.35 dBFS soft-knee threshold
+
+/**
+ * Computes DC-free acoustic energy below 220 Hz (35–220 Hz) via 2048-pt Hann-windowed FFT
+ * to reliably distinguish deeper male voice (Personaje 1) from higher female voice (Personaje 2).
+ */
+function computeEnergyBelow220Hz(
   samples: Float32Array,
   validLen: number,
   sr = 16000,
-): {energy: number; rms: number; f0: number; centroid: number; hasPitch: boolean} {
+): number {
   const len = Math.min(samples.length, validLen);
-  let sumSq = 0;
-  for (let i = 0; i < len; i++) sumSq += samples[i] * samples[i];
-  const rms = Math.sqrt(sumSq / Math.max(1, len));
-  if (rms < 0.0025) {
-    return {energy: sumSq, rms, f0: 0, centroid: 0, hasPitch: false};
-  }
+  if (len <= 0) return 0;
 
-  const winSize = 1024;
-  let bestWinStart = 0;
-  let maxWinEnergy = 0;
-  const hop = 512;
-  for (let w = 0; w + winSize <= len; w += hop) {
-    let wEnergy = 0;
-    for (let i = 0; i < winSize; i++) {
-      const v = samples[w + i];
-      wEnergy += v * v;
+  let mean = 0;
+  for (let i = 0; i < len; i++) {
+    const v = samples[i];
+    if (Number.isFinite(v)) mean += v;
+  }
+  mean /= len;
+
+  const nFft = 2048;
+  const hop = 1024;
+  const win = getHannWindow(nFft);
+  const re = new Float32Array(nFft);
+  const im = new Float32Array(nFft);
+  const binHz = sr / nFft;
+  const minBin = Math.max(1, Math.ceil(35 / binHz));
+  const maxBin = Math.min((nFft >> 1) - 1, Math.floor(220 / binHz));
+
+  let totalLowEnergy = 0;
+  let frameCount = 0;
+
+  if (len < nFft) {
+    for (let i = 0; i < len; i++) {
+      const s = Number.isFinite(samples[i]) ? samples[i] - mean : 0;
+      re[i] = s * win[i];
     }
-    if (wEnergy > maxWinEnergy) {
-      maxWinEnergy = wEnergy;
-      bestWinStart = w;
+    fft(re, im);
+    for (let b = minBin; b <= maxBin; b++) {
+      totalLowEnergy += re[b] * re[b] + im[b] * im[b];
+    }
+    return totalLowEnergy;
+  }
+
+  for (let pos = 0; pos + nFft <= len; pos += hop) {
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < nFft; i++) {
+      const s = Number.isFinite(samples[pos + i]) ? samples[pos + i] - mean : 0;
+      re[i] = s * win[i];
+    }
+    fft(re, im);
+    for (let b = minBin; b <= maxBin; b++) {
+      totalLowEnergy += re[b] * re[b] + im[b] * im[b];
+    }
+    frameCount++;
+  }
+
+  return frameCount > 0 ? totalLowEnergy / frameCount : totalLowEnergy;
+}
+
+/**
+ * Builds a sample-level silence gate from Silero VAD (vad.onnx) 10ms probabilities.
+ * Stays 1.0 whenever ANY person is speaking (including simultaneous overlaps) and
+ * smoothly closes to 0.0 only during true silence when nobody speaks.
+ */
+function buildVadSilenceGate(
+  totalSamples: number,
+  sr: number,
+  vadProbs?: Float32Array,
+): Float32Array | null {
+  if (!vadProbs || vadProbs.length === 0 || totalSamples <= 0) return null;
+
+  const numBins = vadProbs.length;
+  const activeBins = new Uint8Array(numBins);
+  for (let b = 0; b < numBins; b++) {
+    if (vadProbs[b] >= 0.12) activeBins[b] = 1;
+  }
+
+  // Hangover protection: pad 40ms before and 70ms after any speech bin so onsets/consonants stay intact
+  const expandedBins = new Uint8Array(numBins);
+  for (let b = 0; b < numBins; b++) {
+    if (activeBins[b]) {
+      const start = Math.max(0, b - 4);
+      const end = Math.min(numBins - 1, b + 7);
+      for (let k = start; k <= end; k++) expandedBins[k] = 1;
     }
   }
 
-  const minLag = Math.floor(sr / 380); // ~42 samples (380 Hz)
-  const maxLag = Math.floor(sr / 75);  // ~213 samples (75 Hz)
-  let bestLag = 0;
-  let maxAutoCorr = -Infinity;
-  let r0 = 0;
-  for (let i = 0; i < winSize - maxLag; i++) {
-    const s = samples[bestWinStart + i];
-    r0 += s * s;
-  }
-
-  if (r0 > 1e-5) {
-    for (let lag = minLag; lag <= maxLag; lag++) {
-      let rLag = 0;
-      for (let i = 0; i < winSize - maxLag; i++) {
-        rLag += samples[bestWinStart + i] * samples[bestWinStart + i + lag];
+  // Bridge short intra-speech pauses <= 200ms (20 bins)
+  let b = 0;
+  while (b < numBins) {
+    if (expandedBins[b] === 0) {
+      let end = b;
+      while (end < numBins && expandedBins[end] === 0) end++;
+      if (b > 0 && end < numBins && end - b <= 20) {
+        for (let k = b; k < end; k++) expandedBins[k] = 1;
       }
-      const norm = rLag / r0;
-      if (norm > maxAutoCorr) {
-        maxAutoCorr = norm;
-        bestLag = lag;
-      }
+      b = end;
+    } else {
+      b++;
     }
   }
 
-  const f0 = bestLag > 0 && maxAutoCorr >= 0.28 ? sr / bestLag : 0;
+  const gate = new Float32Array(totalSamples);
+  const binSamples = 0.01 * sr;
+  const attackAlpha = 1 - Math.exp(-1 / Math.max(1, Math.round(sr * 0.005)));
+  const releaseAlpha = 1 - Math.exp(-1 / Math.max(1, Math.round(sr * 0.030)));
 
-  let zc = 0;
-  let highEnergy = 0;
-  let lowEnergy = 0;
-  for (let i = 1; i < len; i++) {
-    if ((samples[i] >= 0 && samples[i - 1] < 0) || (samples[i] < 0 && samples[i - 1] >= 0)) {
-      zc++;
-    }
-    const diff = samples[i] - samples[i - 1];
-    highEnergy += diff * diff;
-    lowEnergy += samples[i] * samples[i];
+  let env = expandedBins[0] ? 1.0 : 0.0;
+  for (let i = 0; i < totalSamples; i++) {
+    const binIdx = Math.min(numBins - 1, Math.floor(i / binSamples));
+    const target = expandedBins[binIdx] ? 1.0 : 0.0;
+    const coeff = target > env ? attackAlpha : releaseAlpha;
+    env += (target - env) * coeff;
+    gate[i] = env;
   }
-  const zcr = zc / Math.max(1, len);
-  const centroid = 800 + zcr * 3600 + (highEnergy / Math.max(1e-6, lowEnergy)) * 400;
+  return gate;
+}
 
-  return {
-    energy: sumSq,
-    rms,
-    f0,
-    centroid,
-    hasPitch: f0 >= 70 && f0 <= 380,
-  };
+/**
+ * Applies safe gain normalization (preventing severe over-amplification while keeping
+ * natural dynamics intact) followed by a transparent lookahead soft-knee limiter
+ * so output peak NEVER exceeds 0.84 (-1.5 dBFS).
+ */
+export function applySafeGainAndSoftLimiter(
+  input: Float32Array,
+  sr: number,
+  options?: {ceiling?: number; kneeStart?: number; maxPrePeak?: number},
+): Float32Array {
+  const ceiling = options?.ceiling ?? SAFE_LIMITER_CEILING;
+  const kneeStart = Math.min(ceiling * 0.85, options?.kneeStart ?? SAFE_LIMITER_KNEE_START);
+  const headroom = Math.max(1e-4, ceiling - kneeStart);
+  const maxPrePeak = options?.maxPrePeak ?? 1.25;
+  const n = input.length;
+  const out = new Float32Array(n);
+  if (n === 0) return out;
+
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    const v = input[i];
+    const absV = Number.isFinite(v) ? Math.abs(v) : 0;
+    if (absV > peak) peak = absV;
+  }
+  if (peak < 1e-8) return out;
+
+  // Safe linear trim only if severe over-amplification (> 1.25) exists
+  const preScale = peak > maxPrePeak ? maxPrePeak / peak : 1.0;
+
+  const targetGain = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const raw = Number.isFinite(input[i]) ? input[i] * preScale : 0;
+    const absV = Math.abs(raw);
+    if (absV <= kneeStart) {
+      targetGain[i] = 1.0;
+    } else {
+      const over = absV - kneeStart;
+      const compressed = kneeStart + headroom * Math.tanh(over / headroom);
+      targetGain[i] = compressed / absV;
+    }
+  }
+
+  // Backward lookahead attack pass (2 ms): guarantees gain[i] <= targetGain[i] at every sample
+  const attackStep = 1 - Math.exp(-1 / Math.max(1, Math.round(sr * 0.002)));
+  const lookaheadGain = new Float32Array(n);
+  let gBack = 1.0;
+  for (let i = n - 1; i >= 0; i--) {
+    const tg = targetGain[i];
+    if (tg < gBack) {
+      gBack = tg;
+    } else {
+      gBack += (tg - gBack) * attackStep;
+    }
+    lookaheadGain[i] = Math.min(tg, gBack);
+  }
+
+  // Forward smooth release pass (60 ms): strictly maintains finalGain <= lookaheadGain[i] <= targetGain[i]
+  const releaseStep = 1 - Math.exp(-1 / Math.max(1, Math.round(sr * 0.060)));
+  let gFwd = 1.0;
+  for (let i = 0; i < n; i++) {
+    const gLook = lookaheadGain[i];
+    if (gLook < gFwd) {
+      gFwd = gLook;
+    } else {
+      gFwd += (gLook - gFwd) * releaseStep;
+    }
+    const finalGain = Math.min(gLook, gFwd);
+    const sample = Number.isFinite(input[i]) ? input[i] * preScale * finalGain : 0;
+    out[i] = Math.max(-ceiling, Math.min(ceiling, sample));
+  }
+
+  return out;
+}
+
+/**
+ * Stereo-linked safe gain normalization + transparent soft-knee limiter (-1.5 dBFS / 0.84)
+ * so stereo balance never shifts when one channel hits a transient peak.
+ */
+export function applySafeGainAndSoftLimiterChannels(
+  channels: Float32Array[],
+  sr: number,
+  options?: {ceiling?: number; kneeStart?: number; maxPrePeak?: number},
+): Float32Array[] {
+  if (channels.length === 0) return channels;
+  if (channels.length === 1) {
+    return [applySafeGainAndSoftLimiter(channels[0], sr, options)];
+  }
+
+  const ceiling = options?.ceiling ?? SAFE_LIMITER_CEILING;
+  const kneeStart = Math.min(ceiling * 0.85, options?.kneeStart ?? SAFE_LIMITER_KNEE_START);
+  const headroom = Math.max(1e-4, ceiling - kneeStart);
+  const maxPrePeak = options?.maxPrePeak ?? 1.25;
+  const n = channels[0].length;
+  const numCh = channels.length;
+
+  let peak = 0;
+  for (let ch = 0; ch < numCh; ch++) {
+    const data = channels[ch];
+    for (let i = 0; i < n; i++) {
+      const v = data[i];
+      const absV = Number.isFinite(v) ? Math.abs(v) : 0;
+      if (absV > peak) peak = absV;
+    }
+  }
+
+  const outputs = channels.map(() => new Float32Array(n));
+  if (peak < 1e-8) return outputs;
+
+  const preScale = peak > maxPrePeak ? maxPrePeak / peak : 1.0;
+  const targetGain = new Float32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    let linkedAbs = 0;
+    for (let ch = 0; ch < numCh; ch++) {
+      const v = channels[ch][i];
+      const absV = Number.isFinite(v) ? Math.abs(v * preScale) : 0;
+      if (absV > linkedAbs) linkedAbs = absV;
+    }
+    if (linkedAbs <= kneeStart) {
+      targetGain[i] = 1.0;
+    } else {
+      const over = linkedAbs - kneeStart;
+      const compressed = kneeStart + headroom * Math.tanh(over / headroom);
+      targetGain[i] = compressed / linkedAbs;
+    }
+  }
+
+  const attackStep = 1 - Math.exp(-1 / Math.max(1, Math.round(sr * 0.002)));
+  const lookaheadGain = new Float32Array(n);
+  let gBack = 1.0;
+  for (let i = n - 1; i >= 0; i--) {
+    const tg = targetGain[i];
+    if (tg < gBack) {
+      gBack = tg;
+    } else {
+      gBack += (tg - gBack) * attackStep;
+    }
+    lookaheadGain[i] = Math.min(tg, gBack);
+  }
+
+  const releaseStep = 1 - Math.exp(-1 / Math.max(1, Math.round(sr * 0.060)));
+  let gFwd = 1.0;
+  for (let i = 0; i < n; i++) {
+    const gLook = lookaheadGain[i];
+    if (gLook < gFwd) {
+      gFwd = gLook;
+    } else {
+      gFwd += (gLook - gFwd) * releaseStep;
+    }
+    const finalGain = Math.min(gLook, gFwd) * preScale;
+    for (let ch = 0; ch < numCh; ch++) {
+      const v = channels[ch][i];
+      const s = Number.isFinite(v) ? v * finalGain : 0;
+      outputs[ch][i] = Math.max(-ceiling, Math.min(ceiling, s));
+    }
+  }
+
+  return outputs;
 }
 
 function isBlockActiveSpeech(
@@ -818,123 +1022,28 @@ export interface SpeakerVocalProfileRef {
   refCentroid_1: number;
 }
 
+/**
+ * Stitches MossFormer2 4-second blocks with 40 ms Hann crossfade (640 samples @ 16 kHz).
+ * In each 4s block, assigns the source with higher energy below 220 Hz to Personaje 1
+ * and the other to Personaje 2, preserving both separated signals intact without re-muting.
+ */
 function stitchSeparatedBlocksHann(
   blocks: Array<{start: number; validLen: number; ch0: Float32Array; ch1: Float32Array}>,
   totalSamples16k: number,
-  overlapSamples = 16000,
-  profiles?: SpeakerVocalProfileRef,
+  overlapSamples = 640,
 ): [Float32Array, Float32Array] {
   const out0 = new Float32Array(totalSamples16k);
   const out1 = new Float32Array(totalSamples16k);
   const weightSum = new Float32Array(totalSamples16k);
 
-  const refF0_0 = profiles ? Math.min(profiles.refF0_0, profiles.refF0_1) : 125;
-  const refF0_1 = profiles ? Math.max(profiles.refF0_0, profiles.refF0_1) : 210;
-  const midPitch = (refF0_0 + refF0_1) / 2;
-  const refCentroid_0 = profiles?.refCentroid_0 || 1400;
-  const refCentroid_1 = profiles?.refCentroid_1 || 2200;
-  const midCentroid = (refCentroid_0 + refCentroid_1) / 2;
-
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
-    const a0 = analyzeBlockChannel(blk.ch0, blk.validLen, 16000);
-    const a1 = analyzeBlockChannel(blk.ch1, blk.validLen, 16000);
+    const lowE0 = computeEnergyBelow220Hz(blk.ch0, blk.validLen, 16000);
+    const lowE1 = computeEnergyBelow220Hz(blk.ch1, blk.validLen, 16000);
 
-    const eMax = Math.max(a0.energy, a1.energy);
-    const hasVoice0 = a0.energy > 1e-4 && a0.energy >= eMax * 0.05;
-    const hasVoice1 = a1.energy > 1e-4 && a1.energy >= eMax * 0.05;
-
-    let s0: Float32Array;
-    let s1: Float32Array;
-
-    if (hasVoice0 && hasVoice1) {
-      // Simultaneous overlap: route lower pitch to s0 (Personaje 1, grave) and higher pitch to s1 (Personaje 2, aguda)
-      if (a0.hasPitch && a1.hasPitch && Math.abs(a0.f0 - a1.f0) >= 12) {
-        if (a0.f0 <= a1.f0) {
-          s0 = blk.ch0;
-          s1 = blk.ch1;
-        } else {
-          s0 = blk.ch1;
-          s1 = blk.ch0;
-        }
-      } else if (a0.hasPitch && !a1.hasPitch) {
-        if (a0.f0 <= midPitch || Math.abs(a0.f0 - refF0_0) <= Math.abs(a0.f0 - refF0_1)) {
-          s0 = blk.ch0;
-          s1 = blk.ch1;
-        } else {
-          s0 = blk.ch1;
-          s1 = blk.ch0;
-        }
-      } else if (!a0.hasPitch && a1.hasPitch) {
-        if (a1.f0 <= midPitch || Math.abs(a1.f0 - refF0_0) <= Math.abs(a1.f0 - refF0_1)) {
-          s0 = blk.ch1;
-          s1 = blk.ch0;
-        } else {
-          s0 = blk.ch0;
-          s1 = blk.ch1;
-        }
-      } else {
-        if (a0.centroid <= a1.centroid) {
-          s0 = blk.ch0;
-          s1 = blk.ch1;
-        } else {
-          s0 = blk.ch1;
-          s1 = blk.ch0;
-        }
-      }
-    } else if (hasVoice0 && !hasVoice1) {
-      // Single speaker on ch0: determine whether it matches Personaje 1 (grave) or Personaje 2 (aguda)
-      const isP1 = a0.hasPitch
-        ? a0.f0 <= midPitch || Math.abs(a0.f0 - refF0_0) <= Math.abs(a0.f0 - refF0_1)
-        : a0.centroid <= midCentroid;
-      if (isP1) {
-        s0 = blk.ch0;
-        s1 = new Float32Array(blk.ch1.length);
-      } else {
-        s0 = new Float32Array(blk.ch0.length);
-        s1 = blk.ch0;
-      }
-    } else if (!hasVoice0 && hasVoice1) {
-      // Single speaker on ch1
-      const isP1 = a1.hasPitch
-        ? a1.f0 <= midPitch || Math.abs(a1.f0 - refF0_0) <= Math.abs(a1.f0 - refF0_1)
-        : a1.centroid <= midCentroid;
-      if (isP1) {
-        s0 = blk.ch1;
-        s1 = new Float32Array(blk.ch0.length);
-      } else {
-        s0 = new Float32Array(blk.ch1.length);
-        s1 = blk.ch1;
-      }
-    } else {
-      // Silence
-      s0 = new Float32Array(blk.ch0.length);
-      s1 = new Float32Array(blk.ch1.length);
-    }
-
-    // Resolve overlap correlation with previous block to ensure smooth continuity
-    if (bIdx > 0 && hasVoice0 && hasVoice1) {
-      const ovEnd = Math.min(blk.validLen, overlapSamples);
-      let sameCorr = 0;
-      let swapCorr = 0;
-      let ovEnergy = 0;
-      for (let i = 0; i < ovEnd; i++) {
-        const gIdx = blk.start + i;
-        const w = weightSum[gIdx];
-        if (w > 1e-6) {
-          const prev0 = out0[gIdx] / w;
-          const prev1 = out1[gIdx] / w;
-          ovEnergy += prev0 * prev0 + prev1 * prev1;
-          sameCorr += prev0 * s0[i] + prev1 * s1[i];
-          swapCorr += prev0 * s1[i] + prev1 * s0[i];
-        }
-      }
-      if (ovEnergy > 0.05 && swapCorr > sameCorr * 1.5) {
-        const tmp = s0;
-        s0 = s1;
-        s1 = tmp;
-      }
-    }
+    // Source with greater energy < 220 Hz -> Personaje 1 (s0); the other -> Personaje 2 (s1)
+    const s0 = lowE0 >= lowE1 ? blk.ch0 : blk.ch1;
+    const s1 = lowE0 >= lowE1 ? blk.ch1 : blk.ch0;
 
     const prevBlk = bIdx > 0 ? blocks[bIdx - 1] : null;
     const nextBlk = bIdx < blocks.length - 1 ? blocks[bIdx + 1] : null;
@@ -960,8 +1069,8 @@ function stitchSeparatedBlocksHann(
         w *= 0.5 * (1 + Math.cos((Math.PI * tailIdx) / tailLen));
       }
       const gIdx = blk.start + i;
-      out0[gIdx] += s0[i] * w;
-      out1[gIdx] += s1[i] * w;
+      out0[gIdx] += (Number.isFinite(s0[i]) ? s0[i] : 0) * w;
+      out1[gIdx] += (Number.isFinite(s1[i]) ? s1[i] : 0) * w;
       weightSum[gIdx] += w;
     }
   }
@@ -986,8 +1095,9 @@ export interface SpeechSepRawOptions {
 
 /**
  * 1A. Autonomous Universal Neural Speech Separation (/api/media/speech_sep.onnx — MossFormer2 SS 16K)
- * Processes all 4-second blocks containing active voice without heuristic gating,
- * yielding to UI between blocks and resolving speaker identity automatically.
+ * Processes 4-second blocks with 40 ms Hann crossfade, assigns Personaje 1 (<220 Hz energy) and
+ * Personaje 2 intact, applies vad.onnx silence gate only when nobody speaks, matches original
+ * dynamic RMS level, and applies a -1.5 dBFS (0.84) transparent soft-knee limiter.
  */
 export async function runNeuralSpeechSeparationRaw(
   monoInput: Float32Array,
@@ -1002,8 +1112,8 @@ export async function runNeuralSpeechSeparationRaw(
   let ctx: {ort: OrtModule; session: OrtSession} | null = null;
   const slotStatus = telemetryState.slots.speech_sep.status;
 
-  if (slotStatus === 'loading' && (options?.waitIfLoadingMs ?? 0) >= 0) {
-    const waitMs = options?.waitIfLoadingMs ?? 1200;
+  if (slotStatus === 'loading' && options?.waitIfLoadingMs !== undefined) {
+    const waitMs = options.waitIfLoadingMs;
     if (waitMs > 0) {
       ctx = await Promise.race([
         getOrCreateSession('speech_sep', 180000),
@@ -1018,13 +1128,19 @@ export async function runNeuralSpeechSeparationRaw(
 
   const {ort, session} = ctx;
   const TARGET_SR = 16000;
-  const BLOCK_SAMPLES = 64000;
-  const OVERLAP_SAMPLES = 16000;
+  const BLOCK_SAMPLES = 64000; // 4 s @ 16 kHz
+  const OVERLAP_SAMPLES = 640; // 40 ms Hann crossfade @ 16 kHz
 
   try {
     const mono16k = resampleFloat32(monoInput, sr, TARGET_SR);
     const allRanges = buildChunkRanges16k(mono16k.length, BLOCK_SAMPLES, OVERLAP_SAMPLES);
-    const vadProbs = options?.vadProbabilities10ms;
+    let vadProbs = options?.vadProbabilities10ms;
+    if (!vadProbs) {
+      const vadRes = await runNeuralVad(monoInput, sr);
+      if (vadRes?.usedNeural) {
+        vadProbs = vadRes.probabilities10ms;
+      }
+    }
 
     // Detect all 4-second blocks containing active human speech (discarding only pure silence)
     const selectedRanges = allRanges.filter((r) =>
@@ -1036,6 +1152,7 @@ export async function runNeuralSpeechSeparationRaw(
     }
 
     const inputName = session.inputNames[0] || 'mix';
+    const isLocalModel = telemetryState.slots.speech_sep.source === 'local';
     const blocks: Array<{
       start: number;
       validLen: number;
@@ -1060,16 +1177,18 @@ export async function runNeuralSpeechSeparationRaw(
 
       await new Promise((r) => setTimeout(r, 20));
       let evaluatedResults: Record<string, {data: Float32Array; dims: readonly number[]}> | null = null;
-      try {
-        evaluatedResults = await runWorkerInference(
-          'speech_sep',
-          telemetryState.slots.speech_sep.r2Url,
-          blockData,
-          [1, BLOCK_SAMPLES],
-        );
-      } catch (err) {
-        console.warn('[ANIDA MossFormer2 Worker]', err);
-        evaluatedResults = null;
+      if (!isLocalModel) {
+        try {
+          evaluatedResults = await runWorkerInference(
+            'speech_sep',
+            telemetryState.slots.speech_sep.r2Url,
+            blockData,
+            [1, BLOCK_SAMPLES],
+          );
+        } catch (err) {
+          console.warn('[ANIDA MossFormer2 Worker]', err);
+          evaluatedResults = null;
+        }
       }
 
       if (!evaluatedResults) {
@@ -1133,11 +1252,54 @@ export async function runNeuralSpeechSeparationRaw(
       blocks,
       mono16k.length,
       OVERLAP_SAMPLES,
-      options?.vocalProfiles,
     );
 
-    const streamA = resampleFloat32(stitched0, TARGET_SR, sr, monoInput.length);
-    const streamB = resampleFloat32(stitched1, TARGET_SR, sr, monoInput.length);
+    // Apply vad.onnx silence gate ONLY when nobody is speaking (never re-silencing either speaker)
+    const vadGate = buildVadSilenceGate(mono16k.length, TARGET_SR, vadProbs);
+    if (vadGate) {
+      for (let i = 0; i < mono16k.length; i++) {
+        const g = vadGate[i];
+        stitched0[i] *= g;
+        stitched1[i] *= g;
+      }
+    }
+
+    // Match overall dynamic level of (stitched0 + stitched1) to original active mono16k RMS
+    // so uncalibrated ONNX output scales (>1.0 or too quiet) keep natural dynamics vs original
+    let origSqSum = 0;
+    let sepSqSum = 0;
+    let activeCount = 0;
+    for (let i = 0; i < mono16k.length; i++) {
+      const m = mono16k[i];
+      if (Math.abs(m) > 0.004) {
+        origSqSum += m * m;
+        const sepMix = stitched0[i] + stitched1[i];
+        sepSqSum += sepMix * sepMix;
+        activeCount++;
+      }
+    }
+    if (activeCount > 0 && origSqSum > 1e-8 && sepSqSum > 1e-8) {
+      const origRms = Math.sqrt(origSqSum / activeCount);
+      const sepRms = Math.sqrt(sepSqSum / activeCount);
+      const matchGain = Math.min(4.0, Math.max(0.05, origRms / sepRms));
+      for (let i = 0; i < mono16k.length; i++) {
+        stitched0[i] *= matchGain;
+        stitched1[i] *= matchGain;
+      }
+    }
+
+    const rawStreamA = resampleFloat32(stitched0, TARGET_SR, sr, monoInput.length);
+    const rawStreamB = resampleFloat32(stitched1, TARGET_SR, sr, monoInput.length);
+
+    // Safe gain normalization + transparent soft-knee limiter capped at 0.84 (-1.5 dBFS)
+    const streamA = applySafeGainAndSoftLimiter(rawStreamA, sr, {
+      ceiling: SAFE_LIMITER_CEILING,
+      kneeStart: SAFE_LIMITER_KNEE_START,
+    });
+    const streamB = applySafeGainAndSoftLimiter(rawStreamB, sr, {
+      ceiling: SAFE_LIMITER_CEILING,
+      kneeStart: SAFE_LIMITER_KNEE_START,
+    });
 
     options?.onProgress?.(
       selectedRanges.length,

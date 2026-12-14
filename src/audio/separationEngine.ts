@@ -15,6 +15,7 @@ import {
   ifft,
 } from './fft';
 import {
+  applySafeGainAndSoftLimiterChannels,
   resampleFloat32,
   runNeuralDenoise,
   runNeuralVad,
@@ -2034,8 +2035,37 @@ export function applyStftWienerAndTurnMask(
 }
 
 /**
+ * Builds an optional erasure-only gain mask when the user manually erased 3D points,
+ * without ever silencing speakers based on diarization turn labels.
+ */
+function buildErasedPointsMask(
+  len: number,
+  sr: number,
+  points: AudioPoint3D[],
+): Float32Array | null {
+  const erasedPoints = points.filter((p) => p.erased);
+  if (erasedPoints.length === 0) return null;
+
+  const mask = new Float32Array(len).fill(1.0);
+  const fadeSamples = Math.max(1, Math.round(0.02 * sr));
+  for (const pt of erasedPoints) {
+    const s0 = Math.max(0, Math.floor(pt.time * sr));
+    const s1 = Math.min(len, Math.ceil((pt.time + Math.max(0.01, pt.duration)) * sr));
+    for (let i = s0; i < s1; i++) {
+      mask[i] = 0.0;
+    }
+    for (let k = 1; k <= fadeSamples; k++) {
+      const w = 0.5 * (1 - Math.cos((Math.PI * k) / fadeSamples));
+      if (s0 - k >= 0 && w < mask[s0 - k]) mask[s0 - k] = w;
+      if (s1 - 1 + k < len && w < mask[s1 - 1 + k]) mask[s1 - 1 + k] = w;
+    }
+  }
+  return mask;
+}
+
+/**
  * Combines MossFormer2 neural separated speaker streams (/api/media/speech_sep.onnx)
- * with direct PCM turn-gain masking (-60 dB = 0.001 on other speaker turns, 25ms Hann crossfade).
+ * directly without re-silencing quieter speakers during simultaneous dialogue.
  */
 function renderNeuralSeparatedChannels(
   sourceBuffer: AudioBuffer,
@@ -2055,26 +2085,10 @@ function renderNeuralSeparatedChannels(
     return Array.from({length: numChannels}, () => new Float32Array(len));
   }
 
-  const primary = activeSpeakers[0];
-  const otherAttenDb = primary.otherTurnAttenuationDb ?? -60;
-  const otherGain = dbToLinearAttenuation(otherAttenDb);
-  const crossfadeMs = Math.max(20, Math.min(200, primary.releaseMs ?? 20));
-  const activeSet = new Set(activeSpeakers.map((s) => s.id));
   const hasIsolation = anySolo || speakers.some((s) => s.muted);
-
-  const {pcmGain} = buildTurnPcmGainEnvelope(
-    len,
-    sr,
-    sourceBuffer.duration,
-    points,
-    activeSet,
-    hasIsolation ? otherGain : 1.0,
-    1.0,
-    crossfadeMs,
-  );
-
   const mixedNeural = new Float32Array(len);
   let usedAnyStream = false;
+
   for (const sp of activeSpeakers) {
     const stream = streamsBySpeakerId.get(sp.id);
     if (!stream) continue;
@@ -2089,24 +2103,38 @@ function renderNeuralSeparatedChannels(
     return applyStftWienerAndTurnMask(sourceBuffer, points, speakers);
   }
 
-  const ch0In = sourceBuffer.getChannelData(0);
-  const ch1In = numChannels > 1 ? sourceBuffer.getChannelData(1) : ch0In;
+  const erasedMask = buildErasedPointsMask(len, sr, points);
+  if (erasedMask) {
+    for (let i = 0; i < len; i++) {
+      mixedNeural[i] *= erasedMask[i];
+    }
+  }
+
   const outputs: Float32Array[] = Array.from({length: numChannels}, () => new Float32Array(len));
 
+  if (numChannels === 1) {
+    outputs[0].set(mixedNeural);
+    return outputs;
+  }
+
+  if (activeSpeakers.length === 1 && hasIsolation) {
+    outputs[0].set(mixedNeural);
+    outputs[1].set(mixedNeural);
+    return outputs;
+  }
+
+  const ch0In = sourceBuffer.getChannelData(0);
+  const ch1In = sourceBuffer.getChannelData(1);
   for (let i = 0; i < len; i++) {
-    const gated = mixedNeural[i] * pcmGain[i];
-    if (numChannels === 1) {
-      outputs[0][i] = gated;
-    } else {
-      const lAbs = Math.abs(ch0In[i]);
-      const rAbs = Math.abs(ch1In[i]);
-      const sumAbs = lAbs + rAbs + 1e-6;
-      const panBias = (rAbs - lAbs) / sumAbs;
-      const gainL = 1 - Math.max(0, panBias) * 0.25;
-      const gainR = 1 - Math.max(0, -panBias) * 0.25;
-      outputs[0][i] = gated * gainL;
-      outputs[1][i] = gated * gainR;
-    }
+    const sample = mixedNeural[i];
+    const lAbs = Math.abs(ch0In[i]);
+    const rAbs = Math.abs(ch1In[i]);
+    const sumAbs = lAbs + rAbs + 1e-6;
+    const panBias = (rAbs - lAbs) / sumAbs;
+    const gainL = 1 - Math.max(0, panBias) * 0.25;
+    const gainR = 1 - Math.max(0, -panBias) * 0.25;
+    outputs[0][i] = sample * gainL;
+    outputs[1][i] = sample * gainR;
   }
 
   return outputs;
@@ -2496,6 +2524,8 @@ export async function renderCleanedAudioBuffer(
   head.connect(comp);
   comp.connect(offline.destination);
 
+  let usedNeuralStreams = false;
+
   if (anyBinauralActive && activeSpeakers.length > 0) {
     // Route each active speaker independently through Studio Presence + Web Audio HRTF PannerNode
     for (const sp of activeSpeakers) {
@@ -2506,6 +2536,7 @@ export async function renderCleanedAudioBuffer(
       }));
       let spChannels: Float32Array[];
       if (neuralStreams && neuralStreams.has(sp.id)) {
+        usedNeuralStreams = true;
         spChannels = renderNeuralSeparatedChannels(
           workingBuffer,
           points,
@@ -2581,6 +2612,7 @@ export async function renderCleanedAudioBuffer(
       activeSpeakers.length > 0 &&
       activeSpeakers.every((s) => neuralStreams!.has(s.id))
     ) {
+      usedNeuralStreams = true;
       separatedChannels = renderNeuralSeparatedChannels(
         workingBuffer,
         points,
@@ -2629,9 +2661,15 @@ export async function renderCleanedAudioBuffer(
 
   const rendered = await offline.startRendering();
 
-  // Final guaranteed PCM sample-level gate (0.0 = absolute silence on non-target turns with 20ms Hann crossfade)
-  // so Biquad/Compressor release tails can never bleed into muted turns or exported WAVs.
-  if ((anySolo || anyMuted) && !anyBinauralActive && activeSpeakers.length > 0 && points.length > 0) {
+  // Final guaranteed PCM sample-level gate ONLY for heuristic STFT-Wiener fallback
+  // (never re-silence intact MossFormer2 neural separated streams).
+  if (
+    !usedNeuralStreams &&
+    (anySolo || anyMuted) &&
+    !anyBinauralActive &&
+    activeSpeakers.length > 0 &&
+    points.length > 0
+  ) {
     const primary = activeSpeakers[0];
     const otherGain = dbToLinearAttenuation(primary.otherTurnAttenuationDb ?? -60);
     const crossfadeMs = Math.max(20, Math.min(200, primary.releaseMs ?? 20));
@@ -2652,6 +2690,20 @@ export async function renderCleanedAudioBuffer(
         data[i] *= pcmGain[i];
       }
     }
+  }
+
+  // Final transparent soft-knee limiter (-1.5 dBFS / 0.84) before playback or WAV export
+  const renderedChannels: Float32Array[] = [];
+  for (let ch = 0; ch < rendered.numberOfChannels; ch++) {
+    renderedChannels.push(rendered.getChannelData(ch));
+  }
+  const limitedChannels = applySafeGainAndSoftLimiterChannels(
+    renderedChannels,
+    rendered.sampleRate,
+    {ceiling: 0.84, kneeStart: 0.68},
+  );
+  for (let ch = 0; ch < rendered.numberOfChannels; ch++) {
+    rendered.getChannelData(ch).set(limitedChannels[ch]);
   }
 
   return rendered;
