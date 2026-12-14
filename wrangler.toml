@@ -1,20 +1,17 @@
-name = "anida-vox-3dx"
+name = "anida-vox"
 main = "src/worker.ts"
-compatibility_date = "2026-03-01"
-compatibility_flags = ["nodejs_compat"]
+compatibility_date = "2025-01-01"
 
 [assets]
 directory = "./dist"
+not_found_handling = "single-page-application"
 binding = "ASSETS"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "anida_vox_db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_name = "anida-vox-db"
+database_id = "8734706c-e520-4b5c-890f-c1cc5c6a09b6"
 
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "anida-vox-media"
-
-[vars]
-ONNX_CDN_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/"

@@ -61,47 +61,58 @@ const DEFAULT_LINKS: EcosystemLink[] = [
   },
 ];
 
-let schemaInitialized = false;
+let schemaPromise: Promise<void> | null = null;
 
 async function ensureD1Schema(db: D1Database): Promise<void> {
-  if (schemaInitialized) return;
-  await db.batch([
-    db.prepare(`CREATE TABLE IF NOT EXISTS usuarios_vox (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      nombre_completo TEXT NOT NULL,
-      correo TEXT NOT NULL UNIQUE,
-      perfil TEXT NOT NULL CHECK (perfil IN ('estudiante', 'autodidacta')),
-      institucion TEXT DEFAULT '',
-      fecha_registro TEXT NOT NULL DEFAULT (datetime('now')),
-      ultima_actividad TEXT NOT NULL DEFAULT (datetime('now'))
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS proyectos_realizados (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      titulo TEXT NOT NULL,
-      duracion_segundos REAL NOT NULL DEFAULT 0,
-      fps TEXT NOT NULL DEFAULT '24',
-      cantidad_personajes INTEGER NOT NULL DEFAULT 1,
-      herramienta_usada TEXT NOT NULL,
-      filtros_activos TEXT DEFAULT '',
-      entorno TEXT DEFAULT 'Estudio / Set',
-      correo_usuario TEXT NOT NULL,
-      fecha_creacion TEXT NOT NULL DEFAULT (datetime('now'))
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS config_ecosistema (
-      clave TEXT PRIMARY KEY,
-      valor TEXT NOT NULL,
-      actualizado_en TEXT NOT NULL DEFAULT (datetime('now'))
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS admin_config (
-      clave TEXT PRIMARY KEY,
-      valor_hash TEXT NOT NULL,
-      actualizado_en TEXT NOT NULL DEFAULT (datetime('now'))
-    )`),
-    db.prepare(
-      `INSERT OR IGNORE INTO config_ecosistema (clave, valor) VALUES (?, ?)`,
-    ).bind('ecosystem_links', JSON.stringify(DEFAULT_LINKS)),
-  ]);
-  schemaInitialized = true;
+  if (!schemaPromise) {
+    schemaPromise = db
+      .batch([
+        db.prepare(`CREATE TABLE IF NOT EXISTS usuarios_vox (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          nombre_completo TEXT NOT NULL,
+          correo TEXT NOT NULL UNIQUE,
+          perfil TEXT NOT NULL CHECK (perfil IN ('estudiante', 'autodidacta')),
+          institucion TEXT DEFAULT '',
+          fecha_registro TEXT NOT NULL DEFAULT (datetime('now')),
+          ultima_actividad TEXT NOT NULL DEFAULT (datetime('now'))
+        )`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_usuarios_correo ON usuarios_vox (correo)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_usuarios_perfil ON usuarios_vox (perfil)`),
+        db.prepare(`CREATE TABLE IF NOT EXISTS proyectos_realizados (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          titulo TEXT NOT NULL,
+          duracion_segundos REAL NOT NULL DEFAULT 0,
+          fps TEXT NOT NULL DEFAULT '24',
+          cantidad_personajes INTEGER NOT NULL DEFAULT 1,
+          herramienta_usada TEXT NOT NULL,
+          filtros_activos TEXT DEFAULT '',
+          entorno TEXT DEFAULT 'Estudio / Set',
+          correo_usuario TEXT NOT NULL,
+          fecha_creacion TEXT NOT NULL DEFAULT (datetime('now'))
+        )`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_proyectos_correo ON proyectos_realizados (correo_usuario)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_proyectos_fecha ON proyectos_realizados (fecha_creacion)`),
+        db.prepare(`CREATE TABLE IF NOT EXISTS config_ecosistema (
+          clave TEXT PRIMARY KEY,
+          valor TEXT NOT NULL,
+          actualizado_en TEXT NOT NULL DEFAULT (datetime('now'))
+        )`),
+        db.prepare(`CREATE TABLE IF NOT EXISTS admin_config (
+          clave TEXT PRIMARY KEY,
+          valor_hash TEXT NOT NULL,
+          actualizado_en TEXT NOT NULL DEFAULT (datetime('now'))
+        )`),
+        db.prepare(
+          `INSERT OR IGNORE INTO config_ecosistema (clave, valor) VALUES (?, ?)`,
+        ).bind('ecosystem_links', JSON.stringify(DEFAULT_LINKS)),
+      ])
+      .then(() => undefined)
+      .catch((err) => {
+        schemaPromise = null;
+        throw err;
+      });
+  }
+  return schemaPromise;
 }
 
 function jsonResponse(data: unknown, status = 200): Response {

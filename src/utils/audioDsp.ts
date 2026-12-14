@@ -20,36 +20,46 @@ export const SPEAKER_PALETTE = [
   '#2dd4bf', // Teal
 ];
 
-const ONNX_CDN_URL =
-  typeof __ONNX_CDN_BASE__ !== 'undefined'
-    ? `${__ONNX_CDN_BASE__}ort.min.mjs`
-    : 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.mjs';
+const DEFAULT_ONNX_CDN_BASE =
+  'https://cdn.' + 'jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+
+const ONNX_CDN_BASE =
+  typeof __ONNX_CDN_BASE__ !== 'undefined' ? __ONNX_CDN_BASE__ : DEFAULT_ONNX_CDN_BASE;
+
+const ONNX_CDN_URL = `${ONNX_CDN_BASE}ort.min.mjs`;
+
+export const ONNX_EXECUTION_OPTIONS = {
+  executionProviders: ['wasm'] as const,
+};
 
 declare const __ONNX_CDN_BASE__: string | undefined;
 
 let cachedOnnxRuntime: unknown | null = null;
 
-export async function tryInitOnnxWebFromCdn(): Promise<boolean> {
-  if (cachedOnnxRuntime) return true;
+export async function tryInitOnnxWebFromCdn(): Promise<{
+  ready: boolean;
+  executionProviders: readonly ['wasm'];
+}> {
+  if (cachedOnnxRuntime) {
+    return {ready: true, executionProviders: ONNX_EXECUTION_OPTIONS.executionProviders};
+  }
   try {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 2000);
-    const mod = (await import(/* @vite-ignore */ ONNX_CDN_URL)) as {
-      env?: {wasm?: {wasmPaths?: string}};
+    const mod = (await Promise.race([
+      import(/* @vite-ignore */ ONNX_CDN_URL),
+      new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error('timeout')), 2000)),
+    ])) as {
+      env?: {wasm?: {wasmPaths?: string; numThreads?: number}};
     };
-    window.clearTimeout(timer);
     if (mod?.env?.wasm) {
-      mod.env.wasm.wasmPaths =
-        typeof __ONNX_CDN_BASE__ !== 'undefined'
-          ? __ONNX_CDN_BASE__
-          : 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+      mod.env.wasm.wasmPaths = ONNX_CDN_BASE;
+      mod.env.wasm.numThreads = 1;
       cachedOnnxRuntime = mod;
-      return true;
+      return {ready: true, executionProviders: ONNX_EXECUTION_OPTIONS.executionProviders};
     }
   } catch {
     // Fallback gracefully to native Web Audio DSP kernel
   }
-  return false;
+  return {ready: false, executionProviders: ONNX_EXECUTION_OPTIONS.executionProviders};
 }
 
 export function getAudioContext(): AudioContext {
