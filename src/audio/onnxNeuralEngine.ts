@@ -68,7 +68,7 @@ async function runWorkerInference(
     const timer = window.setTimeout(() => {
       workerPromises.delete(id);
       reject(new Error('Worker timeout'));
-    }, 45000);
+    }, 120000);
 
     workerPromises.set(id, {
       resolve: (res) => {

@@ -319,9 +319,10 @@ interface RawPointInternal extends Omit<AudioPoint3D, 'speakerId'> {
 }
 
 /**
- * 450 ms Temporal Median / Majority Voting Filter (+/- 225 ms around each 10 ms frame)
- * with voiced-nucleus weighting and unvoiced consonant lock so sharp sibilants
- * ("s", "z", "seis", "siete", "diez") never flicker into another speaker's profile.
+ * 300 ms Temporal Median / Majority Voting Filter (+/- 150 ms around each 10 ms frame)
+ * with adaptive F0 thresholding, voiced-nucleus weighting and unvoiced consonant lock so sharp sibilants
+ * ("s", "z", "seis", "siete", "diez") never flicker into another speaker's profile
+ * and clean individual turns transition without lag.
  */
 function smoothSpeakerAssignmentsWithConsonantLock(
   rawAssign: number[],
@@ -331,40 +332,58 @@ function smoothSpeakerAssignmentsWithConsonantLock(
   const n = rawAssign.length;
   if (n === 0 || numClusters <= 1) return [...rawAssign];
 
-  const HALF_WIN_SEC = 0.225; // 450 ms sliding temporal window
+  const HALF_WIN_SEC = 0.150; // 300 ms sliding temporal window
 
-  // Pass 1: Voiced-anchored 450 ms weighted voting (anchors unvoiced sibilants to adjacent vowel nuclei)
+  // Pass 1: Voiced-anchored 300 ms weighted voting with adaptive F0 thresholding
   const pass1 = new Array<number>(n);
   const weightedVotes = new Float64Array(numClusters);
 
   for (let idx = 0; idx < n; idx++) {
     weightedVotes.fill(0);
-    const tCenter = rawFrames[idx].time;
+    const centerFrame = rawFrames[idx];
+    const tCenter = centerFrame.time;
 
-    for (let j = idx; j >= 0; j--) {
+    // Self-anchor: Confident voiced frames strongly assert their own initial assignment
+    if (centerFrame.hasYinF0 && centerFrame.voicedConf >= 0.48) {
+      weightedVotes[rawAssign[idx]] += 4.5;
+    } else if (centerFrame.voicedConf >= 0.35) {
+      weightedVotes[rawAssign[idx]] += 1.5;
+    }
+
+    for (let j = idx - 1; j >= 0; j--) {
       const dt = tCenter - rawFrames[j].time;
       if (dt > HALF_WIN_SEC) break;
-      const distW = 1 - dt / (HALF_WIN_SEC + 0.025);
+      const distW = 1 - dt / (HALF_WIN_SEC + 0.02);
+      let pitchCompW = 1.0;
+      if (centerFrame.hasYinF0 && rawFrames[j].hasYinF0) {
+        const f0Diff = Math.abs(centerFrame.f0 - rawFrames[j].f0);
+        if (f0Diff > 28) pitchCompW = 0.05;
+      }
       const voiceW =
         rawFrames[j].hasYinF0 && rawFrames[j].voicedConf >= 0.48
           ? 3.2
           : rawFrames[j].voicedConf >= 0.35
             ? 1.3
             : 0.25;
-      weightedVotes[rawAssign[j]] += distW * voiceW;
+      weightedVotes[rawAssign[j]] += distW * voiceW * pitchCompW;
     }
 
     for (let j = idx + 1; j < n; j++) {
       const dt = rawFrames[j].time - tCenter;
       if (dt > HALF_WIN_SEC) break;
-      const distW = 1 - dt / (HALF_WIN_SEC + 0.025);
+      const distW = 1 - dt / (HALF_WIN_SEC + 0.02);
+      let pitchCompW = 1.0;
+      if (centerFrame.hasYinF0 && rawFrames[j].hasYinF0) {
+        const f0Diff = Math.abs(centerFrame.f0 - rawFrames[j].f0);
+        if (f0Diff > 28) pitchCompW = 0.05;
+      }
       const voiceW =
         rawFrames[j].hasYinF0 && rawFrames[j].voicedConf >= 0.48
           ? 3.2
           : rawFrames[j].voicedConf >= 0.35
             ? 1.3
             : 0.25;
-      weightedVotes[rawAssign[j]] += distW * voiceW;
+      weightedVotes[rawAssign[j]] += distW * voiceW * pitchCompW;
     }
 
     let bestC = rawAssign[idx];
@@ -378,7 +397,7 @@ function smoothSpeakerAssignmentsWithConsonantLock(
     pass1[idx] = bestC;
   }
 
-  // Pass 2: Pure 450 ms Temporal Median / Majority Voting Filter over speaker labels
+  // Pass 2: Pure 300 ms Temporal Median / Majority Voting Filter over speaker labels
   const medianFiltered = new Array<number>(n);
   const labelCounts = new Int32Array(numClusters);
 
@@ -409,12 +428,12 @@ function smoothSpeakerAssignmentsWithConsonantLock(
     medianFiltered[idx] = modeCount >= Math.ceil(totalInWin * 0.5) ? modeC : pass1[idx];
   }
 
-  // Pass 3: Lock boundary unvoiced sibilants (!hasYinF0) to nearest strongly voiced nucleus within 240 ms
+  // Pass 3: Lock boundary unvoiced sibilants (!hasYinF0) to nearest strongly voiced nucleus within 150 ms
   const locked = [...medianFiltered];
   for (let idx = 0; idx < n; idx++) {
     if (rawFrames[idx].hasYinF0 && rawFrames[idx].voicedConf >= 0.45) continue;
     const t = rawFrames[idx].time;
-    let nearestDist = 0.24;
+    let nearestDist = 0.15;
     let nearestSpeaker = locked[idx];
 
     for (let j = idx - 1; j >= 0; j--) {
@@ -438,22 +457,22 @@ function smoothSpeakerAssignmentsWithConsonantLock(
     locked[idx] = nearestSpeaker;
   }
 
-  // Pass 4: Merge any remaining short isolated island (< 260 ms) flanked by the same speaker
+  // Pass 4: Merge any remaining short isolated island (< 140 ms) flanked by the same speaker
   let i = 0;
   while (i < n) {
     const cls = locked[i];
     let j = i + 1;
-    while (j < n && locked[j] === cls && rawFrames[j].time - rawFrames[j - 1].time < 0.18) {
+    while (j < n && locked[j] === cls && rawFrames[j].time - rawFrames[j - 1].time < 0.15) {
       j++;
     }
     const runDur = rawFrames[j - 1].time - rawFrames[i].time;
     if (
       i > 0 &&
       j < n &&
-      runDur < 0.26 &&
+      runDur < 0.14 &&
       locked[i - 1] === locked[j] &&
-      rawFrames[i].time - rawFrames[i - 1].time < 0.45 &&
-      rawFrames[j].time - rawFrames[j - 1].time < 0.45
+      rawFrames[i].time - rawFrames[i - 1].time < 0.25 &&
+      rawFrames[j].time - rawFrames[j - 1].time < 0.25
     ) {
       const target = locked[i - 1];
       for (let k = i; k < j; k++) locked[k] = target;
@@ -484,7 +503,7 @@ function detectHarmonicOverlaps(
   const rawCand: Array<{secId: string | null; ratio: number}> = rawFrames.map((pt, idx) => {
     const ownId = assignedIds[idx];
     const ownProf = profById.get(ownId);
-    if (!ownProf || pt.rms < 0.015 || pt.voicedConf < 0.36) {
+    if (!ownProf || pt.rms < 0.022 || pt.voicedConf < 0.42) {
       return {secId: null, ratio: 0};
     }
 
@@ -494,6 +513,23 @@ function detectHarmonicOverlaps(
     for (const otherProf of profiles) {
       if (otherProf.id === ownId) continue;
       if (Math.abs(ownProf.f0 - otherProf.f0) < 20) continue;
+
+      const binHz = sr / ANALYSIS_FFT_SIZE;
+      const otherF0Bin = Math.min(pt.magSq.length - 1, Math.max(1, Math.round(otherProf.f0 / binHz)));
+      const otherF0Peak = Math.max(
+        pt.magSq[otherF0Bin - 1] || 0,
+        pt.magSq[otherF0Bin] || 0,
+        pt.magSq[otherF0Bin + 1] || 0,
+      );
+      const ownF0Bin = Math.min(pt.magSq.length - 1, Math.max(1, Math.round(ownProf.f0 / binHz)));
+      const ownF0Peak = Math.max(
+        pt.magSq[ownF0Bin - 1] || 0,
+        pt.magSq[ownF0Bin] || 0,
+        pt.magSq[ownF0Bin + 1] || 0,
+      );
+      if (otherF0Peak < ownF0Peak * 0.15) {
+        continue;
+      }
 
       const combOwn = findBestHarmonicComb(
         pt.magSq,
@@ -515,7 +551,6 @@ function detectHarmonicOverlaps(
       const highF0 = Math.max(combOwn.bestF0, combOther.bestF0);
       const isOctaveRelation = Math.abs(highF0 - lowF0 * 2) < lowF0 * 0.22;
       if (isOctaveRelation) {
-        const binHz = sr / ANALYSIS_FFT_SIZE;
         const half = pt.magSq.length - 1;
         const f1Bin = Math.min(half, Math.max(1, Math.round(lowF0 / binHz)));
         const f3Bin = Math.min(half, Math.max(1, Math.round((lowF0 * 3) / binHz)));
@@ -529,8 +564,8 @@ function detectHarmonicOverlaps(
       const sumE = combOwn.harmonicEnergy + combOther.harmonicEnergy + 1e-12;
       const otherShare = combOther.harmonicEnergy / sumE;
       const ownShare = combOwn.harmonicEnergy / sumE;
-      const minRequiredShare = isOctaveRelation && combOwn.bestF0 < combOther.bestF0 ? 0.46 : 0.34;
-      if (otherShare >= minRequiredShare && ownShare >= 0.34 && otherShare > bestOtherRatio) {
+      const minRequiredShare = isOctaveRelation && combOwn.bestF0 < combOther.bestF0 ? 0.48 : 0.44;
+      if (otherShare >= minRequiredShare && ownShare >= 0.40 && otherShare > bestOtherRatio) {
         bestOtherRatio = otherShare;
         bestOtherId = otherProf.id;
       }
@@ -542,14 +577,15 @@ function detectHarmonicOverlaps(
     };
   });
 
-  // Require >= 5 frames out of 7 (>= 50 ms) to confirm genuine simultaneous speech
+  // Require sustained overlap of at least 14 frames out of 20 (>= 140 ms of continuous dual-harmonic presence)
   for (let i = 0; i < rawFrames.length; i++) {
     if (!rawCand[i].secId) continue;
     let hits = 0;
-    for (let k = Math.max(0, i - 3); k <= Math.min(rawFrames.length - 1, i + 3); k++) {
+    const win = 10;
+    for (let k = Math.max(0, i - win); k <= Math.min(rawFrames.length - 1, i + win); k++) {
       if (rawCand[k].secId === rawCand[i].secId) hits++;
     }
-    if (hits >= 5) {
+    if (hits >= 14) {
       out[i] = {
         secondarySpeakerId: rawCand[i].secId,
         overlapRatio: rawCand[i].ratio,
@@ -939,32 +975,66 @@ export interface AutoImportAnalysisResult {
 }
 
 /**
- * Merges simultaneous two-voice overlap detections (`secondarySpeakerId !== null`)
+ * Merges sustained simultaneous two-voice overlap detections (`secondarySpeakerId !== null`)
  * into padded time ranges so MossFormer2 only runs on actual overlap 4s blocks.
+ * Filters out transient single-frame spikes (< 280 ms), isolating only real simultaneous cross-talk.
  */
 export function computeOverlapBlockRangesSec(
   points: AudioPoint3D[],
-  padSec = 0.35,
-  mergeGapSec = 1.25,
+  padSec = 0.25,
+  mergeGapSec = 0.5,
+  minOverlapDurationSec = 0.28,
 ): Array<{startSec: number; endSec: number}> {
-  const raw: Array<{startSec: number; endSec: number}> = [];
-  for (const pt of points) {
-    if (pt.erased || !pt.secondarySpeakerId) continue;
-    const s = Math.max(0, pt.time - padSec);
-    const e = pt.time + Math.max(0.05, pt.duration) + padSec;
-    if (raw.length > 0 && s <= raw[raw.length - 1].endSec + mergeGapSec) {
-      raw[raw.length - 1].endSec = Math.max(raw[raw.length - 1].endSec, e);
+  const candidateRuns: Array<{startSec: number; endSec: number}> = [];
+  let currentRunStart: number | null = null;
+  let currentRunEnd = 0;
+
+  for (let i = 0; i < points.length; i++) {
+    const pt = points[i];
+    if (pt.erased) continue;
+    const isOverlap = Boolean(pt.secondarySpeakerId);
+
+    if (isOverlap) {
+      if (currentRunStart === null) {
+        currentRunStart = pt.time;
+      }
+      currentRunEnd = pt.time + Math.max(0.01, pt.duration);
     } else {
-      raw.push({startSec: s, endSec: e});
+      if (currentRunStart !== null) {
+        const dur = currentRunEnd - currentRunStart;
+        if (dur >= minOverlapDurationSec) {
+          candidateRuns.push({startSec: currentRunStart, endSec: currentRunEnd});
+        }
+        currentRunStart = null;
+      }
     }
   }
-  return raw;
+  if (currentRunStart !== null) {
+    const dur = currentRunEnd - currentRunStart;
+    if (dur >= minOverlapDurationSec) {
+      candidateRuns.push({startSec: currentRunStart, endSec: currentRunEnd});
+    }
+  }
+
+  if (candidateRuns.length === 0) return [];
+
+  const merged: Array<{startSec: number; endSec: number}> = [];
+  for (const run of candidateRuns) {
+    const s = Math.max(0, run.startSec - padSec);
+    const e = run.endSec + padSec;
+    if (merged.length > 0 && s <= merged[merged.length - 1].endSec + mergeGapSec) {
+      merged[merged.length - 1].endSec = Math.max(merged[merged.length - 1].endSec, e);
+    } else {
+      merged.push({startSec: s, endSec: e});
+    }
+  }
+  return merged;
 }
 
 /**
  * 100% Fast Automatic Import Pipeline (< 1.5s):
  * 1. Silero Voice Activity Detection (vad.onnx, 2 MB, yielded to UI)
- * 2. Sub-syllable 10ms FFT + YIN F0/MFCC extraction + 450ms Temporal Median Filter
+ * 2. Sub-syllable 10ms FFT + YIN F0/MFCC extraction + 300ms Temporal Median Filter
  * 3. Instant STFT Wiener overlap mask + absolute `gain = 0` on other-speaker turns.
  *    (Heavy 67MB MossFormer2 runs selectively only on overlap blocks on demand.)
  */
@@ -986,7 +1056,7 @@ export async function autoAnalyzeImportedAudio(
   await yieldToUi();
   const vadRes = await runNeuralVad(mono, sr);
 
-  onStage?.('Separando personajes con STFT + filtro de mediana 450 ms...');
+  onStage?.('Separando personajes con STFT + filtro de mediana 300 ms...');
   await yieldToUi();
 
   // Extract raw 10ms speech frames with F0 + MFCC across VAD-active windows (yielding periodically to keep UI fluid)

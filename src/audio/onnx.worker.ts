@@ -9,20 +9,30 @@ if (ort.env?.wasm) {
 }
 
 const sessions = new Map<string, ort.InferenceSession>();
+const sessionPromises = new Map<string, Promise<ort.InferenceSession>>();
 
 async function getOrLoadSession(slot: string, r2Url: string): Promise<ort.InferenceSession> {
-  if (sessions.has(slot)) return sessions.get(slot)!;
+  const existing = sessions.get(slot);
+  if (existing) return existing;
+  const inProgress = sessionPromises.get(slot);
+  if (inProgress) return inProgress;
 
-  const res = await fetch(r2Url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${r2Url}`);
-  const buffer = await res.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
+  const promise = (async () => {
+    const res = await fetch(r2Url);
+    if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${r2Url}`);
+    const buffer = await res.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
 
-  const session = await ort.InferenceSession.create(bytes, {
-    executionProviders: ['wasm'],
-  });
-  sessions.set(slot, session);
-  return session;
+    const session = await ort.InferenceSession.create(bytes, {
+      executionProviders: ['wasm'],
+    });
+    sessions.set(slot, session);
+    sessionPromises.delete(slot);
+    return session;
+  })();
+
+  sessionPromises.set(slot, promise);
+  return promise;
 }
 
 self.onmessage = async (e: MessageEvent) => {
