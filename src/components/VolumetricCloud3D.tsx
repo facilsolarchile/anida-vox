@@ -31,12 +31,17 @@ interface VolumetricCloud3DProps {
   onUndo: () => void;
   canUndo: boolean;
   onSeekTime: (timeSec: number) => void;
+  nodeSizeScale?: number;
+  brushRadiusPx?: number;
+  hideBottomDock?: boolean;
 }
 
+const SPHERE_RADIUS = 4.25;
+const SUB_PARTICLES_PER_POINT = 4; // 1 core + 3 organic harmonic micro-satellites
+const MAX_POINTS_INPUT = 18000;
+const MAX_VERTICES = MAX_POINTS_INPUT * SUB_PARTICLES_PER_POINT;
+
 const _vec3 = new THREE.Vector3();
-const _quat = new THREE.Quaternion();
-const _scale = new THREE.Vector3();
-const _mat4 = new THREE.Matrix4();
 const _color = new THREE.Color();
 
 function detectSoftwareGl(): boolean {
@@ -68,6 +73,42 @@ function pointInPolygon(x: number, y: number, poly: Array<{x: number; y: number}
   return inside;
 }
 
+/**
+ * Deterministic spherical/radial projection inside the 3DX harmonic sphere
+ * driven by vocal phase (time + stereo pan), fundamental frequency (F0),
+ * acoustic energy (RMS), and formant spread.
+ */
+function computeSphericalPointPosition(
+  pt: AudioPoint3D,
+  maxTime: number,
+  out: THREE.Vector3,
+): THREE.Vector3 {
+  const normT = maxTime > 0.05 ? pt.time / maxTime : 0;
+  const theta = normT * Math.PI * 2 + pt.pan * 1.15;
+  const pitchNorm = Math.max(0, Math.min(1, (pt.f0 - 80) / 260));
+  const phi = (pitchNorm - 0.5) * Math.PI * 0.76; // Polar angle by F0
+  const energyNorm = Math.min(1, pt.rms * 6.8);
+  const r = Math.max(
+    0.72,
+    Math.min(3.85, 1.15 + energyNorm * 1.95 + (pt.formantRatio - 0.5) * 0.85),
+  );
+  const cosPhi = Math.cos(phi);
+  out.set(
+    r * cosPhi * Math.cos(theta),
+    r * Math.sin(phi),
+    r * cosPhi * Math.sin(theta),
+  );
+  return out;
+}
+
+function pseudoHashUnit(seed: number): number {
+  let x = (seed ^ 0x9e3779b9) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b) >>> 0;
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return x / 4294967295;
+}
+
 export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   points,
   speakers,
@@ -84,6 +125,9 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   onUndo,
   canUndo,
   onSeekTime,
+  nodeSizeScale: externalNodeSize,
+  brushRadiusPx: externalBrushRadius,
+  hideBottomDock = false,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -92,18 +136,27 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   const [reassignTarget, setReassignTarget] = useState<string>(speakers[0]?.id || '');
   const [lassoPoly, setLassoPoly] = useState<Array<{x: number; y: number}>>([]);
   const [webglLost, setWebglLost] = useState(false);
-  const [nodeSizeScale, setNodeSizeScale] = useState(1.0);
-  const [brushRadiusPx, setBrushRadiusPx] = useState(24);
+  const [internalNodeSizeScale, setInternalNodeSizeScale] = useState(1.0);
+  const [internalBrushRadiusPx, setInternalBrushRadiusPx] = useState(24);
   const [cursorPos, setCursorPos] = useState<{x: number; y: number} | null>(null);
 
-  // Sync reassign target if speakers change
+  const nodeSizeScale = externalNodeSize ?? internalNodeSizeScale;
+  const brushRadiusPx = externalBrushRadius ?? internalBrushRadiusPx;
+
   useEffect(() => {
     if (speakers.length > 0 && !speakers.some((s) => s.id === reassignTarget)) {
       setReassignTarget(speakers[0].id);
     }
   }, [speakers, reassignTarget]);
 
-  // Mutable refs so React updates never tear down WebGLRenderer
+  const maxTime = React.useMemo(() => {
+    let m = 0;
+    for (let i = 0; i < points.length; i++) {
+      if (points[i].time > m) m = points[i].time;
+    }
+    return Math.max(1, m);
+  }, [points]);
+
   const stateRef = useRef({
     points,
     speakers,
@@ -114,6 +167,7 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     selectedPointIds,
     nodeSizeScale,
     brushRadiusPx,
+    maxTime,
   });
   stateRef.current = {
     points,
@@ -125,6 +179,7 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     selectedPointIds,
     nodeSizeScale,
     brushRadiusPx,
+    maxTime,
   };
 
   const callbacksRef = useRef({
@@ -139,13 +194,10 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     camera: THREE.PerspectiveCamera;
     renderer: THREE.WebGLRenderer;
     controls: OrbitControls;
-    instancedMesh: THREE.InstancedMesh | null;
-    threadsLines: THREE.LineSegments | null;
+    particleSystem: THREE.Points;
     playheadRing: THREE.Mesh;
-    maxCapacity: number;
   } | null>(null);
 
-  // Initialize Three.js Scene once
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -153,20 +205,21 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     const isSoftwareGl = detectSoftwareGl();
     const width = container.clientWidth || 800;
     const height = container.clientHeight || 480;
+    const pixelRatio = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x0c0f12);
-    scene.fog = new THREE.FogExp2(0x0c0f12, 0.032);
+    scene.background = new THREE.Color(0x0a0d11);
+    scene.fog = new THREE.FogExp2(0x0a0d11, 0.026);
 
-    const camera = new THREE.PerspectiveCamera(48, width / height, 0.1, 120);
-    camera.position.set(7.5, 4.8, 8.8);
+    const camera = new THREE.PerspectiveCamera(46, width / height, 0.1, 120);
+    camera.position.set(6.4, 3.6, 8.2);
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
     });
     renderer.setSize(width, height);
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(pixelRatio);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
@@ -180,114 +233,231 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
-    controls.minDistance = 3.5;
-    controls.maxDistance = 24;
-    controls.maxPolarAngle = Math.PI * 0.85;
+    controls.minDistance = 3.2;
+    controls.maxDistance = 20;
+    controls.maxPolarAngle = Math.PI * 0.92;
+    controls.minPolarAngle = Math.PI * 0.08;
 
-    // 3-Point Studio Lighting
-    const hemi = new THREE.HemisphereLight(0x8aa8c8, 0x15181e, 0.7);
+    // Warm/cool studio lighting for translucent harmonic dome
+    const hemi = new THREE.HemisphereLight(0x88acd4, 0x13171d, 0.75);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xfff0d4, 1.8);
-    keyLight.position.set(8, 12, 8);
+    const keyLight = new THREE.DirectionalLight(0xfff1d6, 1.45);
+    keyLight.position.set(8, 10, 8);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0xc8a642, 0.9);
-    rimLight.position.set(-8, 6, -9);
+    const rimLight = new THREE.DirectionalLight(0xc8a642, 0.85);
+    rimLight.position.set(-8, -4, -9);
     scene.add(rimLight);
 
-    // Acoustic Stage Floor & Azimuth Rings
-    const floorGroup = new THREE.Group();
-    const gridHelper = new THREE.GridHelper(12, 24, 0x2b3440, 0x181f27);
-    gridHelper.position.y = -3.1;
-    floorGroup.add(gridHelper);
+    // Organic Translucent Harmonic Reference Sphere (No square box, no rectangular floor grid)
+    const vaultGroup = new THREE.Group();
 
-    const ringGeo = new THREE.RingGeometry(4.35, 4.4, 64);
-    const ringMat = new THREE.MeshBasicMaterial({
+    const outerSphereGeo = new THREE.SphereGeometry(SPHERE_RADIUS, 48, 32);
+    const fresnelRimMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uColorRim: {value: new THREE.Color(0x6d93bd)},
+        uColorGold: {value: new THREE.Color(0xc8a642)},
+      },
+      vertexShader: `
+        varying vec3 vNormalDir;
+        varying vec3 vViewDir;
+        void main() {
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vNormalDir = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPos.xyz);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColorRim;
+        uniform vec3 uColorGold;
+        varying vec3 vNormalDir;
+        varying vec3 vViewDir;
+        void main() {
+          float fresnel = pow(1.0 - abs(dot(vNormalDir, vViewDir)), 3.1);
+          vec3 col = mix(uColorRim, uColorGold, fresnel * 0.32);
+          float alpha = 0.025 + fresnel * 0.22;
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+    });
+    const outerSphere = new THREE.Mesh(outerSphereGeo, fresnelRimMat);
+    outerSphere.renderOrder = 2;
+    vaultGroup.add(outerSphere);
+
+    const innerShellGeo = new THREE.SphereGeometry(SPHERE_RADIUS - 0.03, 40, 28);
+    const innerShellMat = new THREE.MeshPhysicalMaterial({
+      color: 0x162230,
+      transparent: true,
+      opacity: 0.06,
+      roughness: 0.14,
+      metalness: 0.08,
+      depthWrite: false,
+      side: THREE.BackSide,
+    });
+    const innerShell = new THREE.Mesh(innerShellGeo, innerShellMat);
+    innerShell.renderOrder = 1;
+    vaultGroup.add(innerShell);
+
+    // Subtle circular orbital reference arcs (harmonic equator + 2 inclined meridians + inner core)
+    const equatorGeo = new THREE.TorusGeometry(SPHERE_RADIUS + 0.01, 0.008, 8, 96);
+    const equatorMat = new THREE.MeshBasicMaterial({
+      color: 0x526b88,
+      transparent: true,
+      opacity: 0.24,
+    });
+    const equatorRing = new THREE.Mesh(equatorGeo, equatorMat);
+    equatorRing.rotation.x = Math.PI / 2;
+    vaultGroup.add(equatorRing);
+
+    const meridianGeo = new THREE.TorusGeometry(SPHERE_RADIUS, 0.006, 8, 96);
+    const meridianMat = new THREE.MeshBasicMaterial({
+      color: 0x3b4d63,
+      transparent: true,
+      opacity: 0.17,
+    });
+    const meridianA = new THREE.Mesh(meridianGeo, meridianMat);
+    meridianA.rotation.y = Math.PI / 6;
+    meridianA.rotation.x = Math.PI / 3;
+    vaultGroup.add(meridianA);
+
+    const meridianB = new THREE.Mesh(meridianGeo, meridianMat);
+    meridianB.rotation.y = -Math.PI / 3;
+    meridianB.rotation.x = -Math.PI / 3;
+    vaultGroup.add(meridianB);
+
+    const coreRingGeo = new THREE.TorusGeometry(1.35, 0.006, 8, 72);
+    const coreRingMat = new THREE.MeshBasicMaterial({
       color: 0xc8a642,
-      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.14,
+    });
+    const coreRing = new THREE.Mesh(coreRingGeo, coreRingMat);
+    coreRing.rotation.x = Math.PI / 2;
+    vaultGroup.add(coreRing);
+
+    // Subtle ambient harmonic dust halo along sphere shell
+    const ambientDustGeo = new THREE.BufferGeometry();
+    const ambientCount = 420;
+    const ambientPos = new Float32Array(ambientCount * 3);
+    for (let i = 0; i < ambientCount; i++) {
+      const u = pseudoHashUnit(i * 17 + 3);
+      const v = pseudoHashUnit(i * 31 + 11);
+      const theta = u * Math.PI * 2;
+      const phi = Math.acos(2 * v - 1) - Math.PI / 2;
+      const r = SPHERE_RADIUS * (0.96 + pseudoHashUnit(i * 43 + 7) * 0.04);
+      ambientPos[i * 3] = r * Math.cos(phi) * Math.cos(theta);
+      ambientPos[i * 3 + 1] = r * Math.sin(phi);
+      ambientPos[i * 3 + 2] = r * Math.cos(phi) * Math.sin(theta);
+    }
+    ambientDustGeo.setAttribute('position', new THREE.BufferAttribute(ambientPos, 3));
+    const ambientDustMat = new THREE.PointsMaterial({
+      color: 0x627c9c,
+      size: 0.032,
+      sizeAttenuation: true,
       transparent: true,
       opacity: 0.25,
+      depthWrite: false,
     });
-    const outerRing = new THREE.Mesh(ringGeo, ringMat);
-    outerRing.rotation.x = -Math.PI / 2;
-    outerRing.position.y = -3.08;
-    floorGroup.add(outerRing);
+    const ambientDust = new THREE.Points(ambientDustGeo, ambientDustMat);
+    vaultGroup.add(ambientDust);
 
-    // Central acoustic axis spire
-    const axisGeo = new THREE.CylinderGeometry(0.015, 0.015, 6.2, 12);
-    const axisMat = new THREE.MeshStandardMaterial({
-      color: 0x384352,
-      metalness: 0.8,
-      roughness: 0.3,
-    });
-    const axisMesh = new THREE.Mesh(axisGeo, axisMat);
-    axisMesh.position.y = 0;
-    floorGroup.add(axisMesh);
-    scene.add(floorGroup);
+    scene.add(vaultGroup);
 
-    // Playhead Ring
-    const playheadGeo = new THREE.TorusGeometry(4.45, 0.025, 12, 72);
+    // Golden Harmonic Playhead Orbital Ring
+    const playheadGeo = new THREE.TorusGeometry(SPHERE_RADIUS + 0.04, 0.013, 10, 96);
     const playheadMat = new THREE.MeshStandardMaterial({
       color: 0xc8a642,
       emissive: 0xc8a642,
-      emissiveIntensity: 0.65,
+      emissiveIntensity: 0.55,
       roughness: 0.25,
       metalness: 0.85,
+      transparent: true,
+      opacity: 0.65,
     });
     const playheadRing = new THREE.Mesh(playheadGeo, playheadMat);
     playheadRing.rotation.x = Math.PI / 2;
-    playheadRing.position.y = -3.05;
     scene.add(playheadRing);
 
-    // Pre-allocate InstancedMesh for up to 18000 sub-syllable 10ms points (1 draw call)
-    const maxCapacity = 18000;
-    const sphereGeo = new THREE.IcosahedronGeometry(0.085, 1);
-    const sphereMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.22,
-      metalness: 0.55,
-    });
-    const instancedMesh = new THREE.InstancedMesh(sphereGeo, sphereMat, maxCapacity);
-    instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    instancedMesh.instanceColor = new THREE.InstancedBufferAttribute(
-      new Float32Array(maxCapacity * 3),
-      3,
-    );
-    instancedMesh.count = 0;
-    instancedMesh.frustumCulled = false;
-    scene.add(instancedMesh);
+    // High-Density Fine Luminous Micro-Particles (No chunky spheres, no connecting threads)
+    const particleGeo = new THREE.BufferGeometry();
+    const posBuf = new Float32Array(MAX_VERTICES * 3);
+    const colBuf = new Float32Array(MAX_VERTICES * 3);
+    const sizeBuf = new Float32Array(MAX_VERTICES);
+    const alphaBuf = new Float32Array(MAX_VERTICES);
 
-    // Dynamic Threads LineSegments
-    const maxLines = maxCapacity * 2;
-    const lineGeo = new THREE.BufferGeometry();
-    lineGeo.setAttribute(
-      'position',
-      new THREE.BufferAttribute(new Float32Array(maxLines * 3), 3),
-    );
-    lineGeo.setAttribute(
-      'color',
-      new THREE.BufferAttribute(new Float32Array(maxLines * 3), 3),
-    );
-    lineGeo.setDrawRange(0, 0);
-    const lineMat = new THREE.LineBasicMaterial({
-      vertexColors: true,
+    const posAttr = new THREE.BufferAttribute(posBuf, 3);
+    const colAttr = new THREE.BufferAttribute(colBuf, 3);
+    const sizeAttr = new THREE.BufferAttribute(sizeBuf, 1);
+    const alphaAttr = new THREE.BufferAttribute(alphaBuf, 1);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    colAttr.setUsage(THREE.DynamicDrawUsage);
+    sizeAttr.setUsage(THREE.DynamicDrawUsage);
+    alphaAttr.setUsage(THREE.DynamicDrawUsage);
+
+    particleGeo.setAttribute('position', posAttr);
+    particleGeo.setAttribute('color', colAttr);
+    particleGeo.setAttribute('aSize', sizeAttr);
+    particleGeo.setAttribute('aAlpha', alphaAttr);
+    particleGeo.setDrawRange(0, 0);
+
+    const particleMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uPixelRatio: {value: pixelRatio},
+      },
+      vertexShader: `
+        attribute vec3 color;
+        attribute float aSize;
+        attribute float aAlpha;
+        varying vec3 vColor;
+        varying float vAlpha;
+        uniform float uPixelRatio;
+
+        void main() {
+          vColor = color;
+          vAlpha = aAlpha;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = clamp(aSize * uPixelRatio * (16.5 / max(1.8, -mvPosition.z)), 1.5, 10.0);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          vec2 uv = gl_PointCoord - vec2(0.5);
+          float d = length(uv);
+          if (d > 0.5) discard;
+          float core = smoothstep(0.32, 0.03, d);
+          float halo = smoothstep(0.5, 0.14, d) * 0.4;
+          float intensity = core + halo;
+          vec3 lumColor = mix(vColor, vec3(1.0), core * 0.34);
+          gl_FragColor = vec4(lumColor, intensity * vAlpha);
+        }
+      `,
       transparent: true,
-      opacity: 0.62,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
     });
-    const threadsLines = new THREE.LineSegments(lineGeo, lineMat);
-    threadsLines.frustumCulled = false;
-    scene.add(threadsLines);
+
+    const particleSystem = new THREE.Points(particleGeo, particleMat);
+    particleSystem.frustumCulled = false;
+    particleSystem.renderOrder = 3;
+    scene.add(particleSystem);
 
     threeRef.current = {
       scene,
       camera,
       renderer,
       controls,
-      instancedMesh,
-      threadsLines,
+      particleSystem,
       playheadRing,
-      maxCapacity,
     };
 
     const onContextLost = (e: Event) => {
@@ -349,6 +519,7 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
         toolMode: mode,
         selectedPointIds: selIds,
         nodeSizeScale: nodeScale,
+        maxTime: durMax,
       } = stateRef.current;
 
       controls.enabled = mode === 'orbit';
@@ -357,85 +528,108 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
       const speakerMap = new Map(spks.map((s) => [s.id, s]));
       const anySolo = spks.some((s) => s.solo);
 
-      // Update playhead elevation pulse
-      const targetRingY = playing ? -2.95 + Math.sin(clock.elapsedTime * 3) * 0.08 : -3.05;
-      playheadRing.position.y = THREE.MathUtils.damp(playheadRing.position.y, targetRingY, 8, delta);
+      // Gentle orbital sweep of harmonic sphere & playhead ring
+      const playPhase = durMax > 0 ? (curT / durMax) * Math.PI * 2 : 0;
+      playheadRing.rotation.z = THREE.MathUtils.damp(
+        playheadRing.rotation.z,
+        playing ? playPhase : 0,
+        7,
+        delta,
+      );
+      playheadRing.rotation.x = THREE.MathUtils.damp(
+        playheadRing.rotation.x,
+        Math.PI / 2 + (playing ? Math.sin(clock.elapsedTime * 1.4) * 0.16 : 0.08),
+        6,
+        delta,
+      );
+      vaultGroup.rotation.y += delta * (playing ? 0.045 : 0.012);
 
-      const count = Math.min(pts.length, maxCapacity);
-      instancedMesh.count = count;
+      const ptCount = Math.min(pts.length, MAX_POINTS_INPUT);
+      let vIdx = 0;
 
-      const linePosAttr = lineGeo.attributes.position as THREE.BufferAttribute;
-      const lineColAttr = lineGeo.attributes.color as THREE.BufferAttribute;
-      let lineVerts = 0;
-      const lastPointBySpeaker = new Map<string, AudioPoint3D>();
-
-      for (let i = 0; i < count; i++) {
+      for (let i = 0; i < ptCount; i++) {
         const pt = pts[i];
         const sp = speakerMap.get(pt.speakerId);
         const isSelected = selIds.has(pt.id);
 
-        // Lifetime / Estela visibility attenuation around playhead
         const timeDelta = Math.abs(curT - pt.time);
-        const inTrail = !playing || pt.time <= curT + 0.15;
+        const inTrail = !playing || pt.time <= curT + 0.14;
         const trailFactor =
           curT > 0.05
-            ? Math.max(0.18, 1 - Math.max(0, curT - pt.time) / Math.max(0.1, life))
-            : 0.92;
+            ? Math.max(0.16, 1 - Math.max(0, curT - pt.time) / Math.max(0.1, life))
+            : 0.9;
 
-        const isNearPlayhead = timeDelta < 0.14;
+        const isNearPlayhead = timeDelta < 0.12;
         const mutedOrInactive =
           pt.erased || (sp && (sp.muted || (anySolo && !sp.solo)));
 
-        const baseScale =
-          (pt.erased
-            ? 0.25
-            : (0.62 + pt.rms * 2.1) *
-              (isSelected ? 1.55 : isNearPlayhead ? 1.45 : inTrail ? trailFactor : 0.34)) *
-          nodeScale;
-
-        _vec3.set(pt.x, pt.y, pt.z);
-        _scale.setScalar(Math.max(0.1, Math.min(3.5, baseScale)));
-        _mat4.compose(_vec3, _quat, _scale);
-        instancedMesh.setMatrixAt(i, _mat4);
+        computeSphericalPointPosition(pt, durMax, _vec3);
 
         if (isSelected) {
           _color.set('#ffffff');
         } else if (pt.erased) {
-          _color.set('#333a44');
+          _color.set('#2c343f');
         } else {
           _color.set(sp?.color || '#c8a642');
-          if (mutedOrInactive) _color.multiplyScalar(0.28);
-          else if (!inTrail && curT > 0.05) _color.multiplyScalar(0.35);
-          else _color.multiplyScalar(0.55 + trailFactor * 0.6);
         }
-        instancedMesh.setColorAt(i, _color);
 
-        // Connect consecutive points of same speaker within lifetime window
-        if (!pt.erased && sp && !mutedOrInactive) {
-          const prev = lastPointBySpeaker.get(pt.speakerId);
-          if (
-            prev &&
-            pt.time - prev.time <= Math.max(0.35, life * 0.6) &&
-            lineVerts + 2 <= maxLines
-          ) {
-            const c = _color.set(sp.color);
-            linePosAttr.setXYZ(lineVerts, prev.x, prev.y, prev.z);
-            lineColAttr.setXYZ(lineVerts, c.r, c.g, c.b);
-            lineVerts++;
-            linePosAttr.setXYZ(lineVerts, pt.x, pt.y, pt.z);
-            lineColAttr.setXYZ(lineVerts, c.r, c.g, c.b);
-            lineVerts++;
+        const baseAlpha = pt.erased
+          ? 0.12
+          : mutedOrInactive
+            ? 0.14
+            : isSelected
+              ? 0.98
+              : isNearPlayhead
+                ? 0.95
+                : inTrail
+                  ? 0.35 + trailFactor * 0.52
+                  : 0.2;
+
+        const coreSize =
+          (pt.erased
+            ? 0.9
+            : (1.45 + Math.min(1.6, pt.rms * 6.5)) *
+              (isSelected ? 1.45 : isNearPlayhead ? 1.38 : 1.0)) * nodeScale;
+
+        for (let sub = 0; sub < SUB_PARTICLES_PER_POINT; sub++) {
+          let px = _vec3.x;
+          let py = _vec3.y;
+          let pz = _vec3.z;
+          let pSize = coreSize;
+          let pAlpha = baseAlpha;
+
+          if (sub > 0) {
+            const h1 = pseudoHashUnit(pt.id * 73 + sub * 197);
+            const h2 = pseudoHashUnit(pt.id * 139 + sub * 311);
+            const h3 = pseudoHashUnit(pt.id * 251 + sub * 409);
+            const spread = 0.1 + pt.formantRatio * 0.22 + Math.min(0.18, pt.rms * 1.4);
+            const a1 = h1 * Math.PI * 2;
+            const a2 = (h2 - 0.5) * Math.PI;
+            const rad = spread * (0.45 + h3 * 0.65);
+            px += rad * Math.cos(a2) * Math.cos(a1);
+            py += rad * Math.sin(a2);
+            pz += rad * Math.cos(a2) * Math.sin(a1);
+            pSize = coreSize * (0.55 + h3 * 0.28);
+            pAlpha = baseAlpha * (0.52 + h1 * 0.25);
           }
-          lastPointBySpeaker.set(pt.speakerId, pt);
+
+          posBuf[vIdx * 3] = px;
+          posBuf[vIdx * 3 + 1] = py;
+          posBuf[vIdx * 3 + 2] = pz;
+          colBuf[vIdx * 3] = _color.r;
+          colBuf[vIdx * 3 + 1] = _color.g;
+          colBuf[vIdx * 3 + 2] = _color.b;
+          sizeBuf[vIdx] = pSize;
+          alphaBuf[vIdx] = pAlpha;
+          vIdx++;
         }
       }
 
-      instancedMesh.instanceMatrix.needsUpdate = true;
-      if (instancedMesh.instanceColor) instancedMesh.instanceColor.needsUpdate = true;
-
-      linePosAttr.needsUpdate = true;
-      lineColAttr.needsUpdate = true;
-      lineGeo.setDrawRange(0, lineVerts);
+      posAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      sizeAttr.needsUpdate = true;
+      alphaAttr.needsUpdate = true;
+      particleGeo.setDrawRange(0, vIdx);
 
       renderer.render(scene, camera);
 
@@ -456,14 +650,20 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       controls.dispose();
-      sphereGeo.dispose();
-      sphereMat.dispose();
-      lineGeo.dispose();
-      lineMat.dispose();
-      ringGeo.dispose();
-      ringMat.dispose();
-      axisGeo.dispose();
-      axisMat.dispose();
+      particleGeo.dispose();
+      particleMat.dispose();
+      outerSphereGeo.dispose();
+      fresnelRimMat.dispose();
+      innerShellGeo.dispose();
+      innerShellMat.dispose();
+      equatorGeo.dispose();
+      equatorMat.dispose();
+      meridianGeo.dispose();
+      meridianMat.dispose();
+      coreRingGeo.dispose();
+      coreRingMat.dispose();
+      ambientDustGeo.dispose();
+      ambientDustMat.dispose();
       playheadGeo.dispose();
       playheadMat.dispose();
       renderer.dispose();
@@ -494,23 +694,30 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
 
     if (toolMode === 'click') {
       const ctx = threeRef.current;
-      if (!ctx?.instancedMesh) return;
-      const ndc = new THREE.Vector2(
-        (coords.x / coords.width) * 2 - 1,
-        -(coords.y / coords.height) * 2 + 1,
-      );
-      const raycaster = new THREE.Raycaster();
-      raycaster.setFromCamera(ndc, ctx.camera);
-      const hits = raycaster.intersectObject(ctx.instancedMesh, false);
-      if (hits.length > 0 && hits[0].instanceId !== undefined) {
-        const pt = points[hits[0].instanceId];
-        if (pt) {
-          const next = new Set(e.shiftKey ? selectedPointIds : []);
-          if (next.has(pt.id)) next.delete(pt.id);
-          else next.add(pt.id);
-          callbacksRef.current.onSelectPoints(next);
-          callbacksRef.current.onSeekTime(pt.time);
+      if (!ctx) return;
+      const durMax = stateRef.current.maxTime;
+      let bestPt: AudioPoint3D | null = null;
+      let bestDist = 16;
+
+      for (const pt of stateRef.current.points) {
+        if (pt.erased) continue;
+        computeSphericalPointPosition(pt, durMax, _vec3).project(ctx.camera);
+        if (_vec3.z > 1) continue;
+        const sx = ((_vec3.x + 1) / 2) * coords.width;
+        const sy = ((-_vec3.y + 1) / 2) * coords.height;
+        const d = Math.hypot(sx - coords.x, sy - coords.y);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPt = pt;
         }
+      }
+
+      if (bestPt) {
+        const next = new Set(e.shiftKey ? selectedPointIds : []);
+        if (next.has(bestPt.id)) next.delete(bestPt.id);
+        else next.add(bestPt.id);
+        callbacksRef.current.onSelectPoints(next);
+        callbacksRef.current.onSeekTime(bestPt.time);
       } else if (!e.shiftKey) {
         callbacksRef.current.onSelectPoints(new Set());
       }
@@ -528,11 +735,12 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
     const ctx = threeRef.current;
     if (!ctx) return;
     const radiusPx = stateRef.current.brushRadiusPx;
+    const durMax = stateRef.current.maxTime;
     const newlyErased: number[] = [];
 
     for (const pt of stateRef.current.points) {
       if (pt.erased || erasedBufferRef.current.has(pt.id)) continue;
-      _vec3.set(pt.x, pt.y, pt.z).project(ctx.camera);
+      computeSphericalPointPosition(pt, durMax, _vec3).project(ctx.camera);
       if (_vec3.z > 1) continue;
       const sx = ((_vec3.x + 1) / 2) * width;
       const sy = ((-_vec3.y + 1) / 2) * height;
@@ -571,11 +779,13 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
       const poly = lassoPointsRef.current;
       const ctx = threeRef.current;
       const rect = overlayRef.current?.getBoundingClientRect();
+      const durMax = stateRef.current.maxTime;
       if (poly.length >= 3 && ctx && rect) {
         const picked = new Set<number>();
         const tol = Math.max(4, stateRef.current.brushRadiusPx * 0.25);
         for (const pt of stateRef.current.points) {
-          _vec3.set(pt.x, pt.y, pt.z).project(ctx.camera);
+          if (pt.erased) continue;
+          computeSphericalPointPosition(pt, durMax, _vec3).project(ctx.camera);
           if (_vec3.z > 1) continue;
           const sx = ((_vec3.x + 1) / 2) * rect.width;
           const sy = ((-_vec3.y + 1) / 2) * rect.height;
@@ -596,7 +806,7 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   const resetCamera = () => {
     const ctx = threeRef.current;
     if (!ctx) return;
-    ctx.camera.position.set(7.5, 4.8, 8.8);
+    ctx.camera.position.set(6.4, 3.6, 8.2);
     ctx.controls.target.set(0, 0, 0);
     ctx.controls.update();
   };
@@ -604,7 +814,7 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
   const polyString = lassoPoly.map((p) => `${p.x},${p.y}`).join(' ');
 
   return (
-    <div className="relative w-full h-full min-h-[420px] bg-[#0c0f12] rounded-xl border border-white/[0.08] overflow-hidden select-none">
+    <div className="relative w-full h-full min-h-[380px] bg-[#0a0d11] rounded-xl border border-white/[0.08] overflow-hidden select-none">
       {/* Isolated WebGL Mount */}
       <div ref={mountRef} className="w-full h-full" />
 
@@ -651,13 +861,17 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
         )}
       </div>
 
-      {/* Minimal Top-Left Axis Legend */}
-      <div className="absolute top-3 left-3 pointer-events-none flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#0c0f12]/85 border border-white/10 text-[11px] text-[#a4b0be]">
-        <span className="font-semibold text-[#e8ecf1]">Volumen Acústico 3DX</span>
+      {/* Minimal Spherical Axis Legend */}
+      <div
+        className={`absolute left-3 pointer-events-none flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#0c0f12]/85 border border-white/10 text-[11px] text-[#a4b0be] ${
+          hideBottomDock ? 'bottom-3' : 'top-3'
+        }`}
+      >
+        <span className="font-semibold text-[#e8ecf1]">Bóveda Esférica 3DX</span>
         <span aria-hidden="true">·</span>
         <span className="font-mono">10 ms · FFT 4096</span>
         <span aria-hidden="true">·</span>
-        <span className="font-mono">Y: F0 · X: Paneo · Z: Tiempo</span>
+        <span className="font-mono">Radial: Energía · Polar: F0 · Fase: Tiempo</span>
       </div>
 
       {/* Top-Right Camera Reset & Selected Count */}
@@ -680,170 +894,169 @@ export const VolumetricCloud3D: React.FC<VolumetricCloud3DProps> = ({
 
       {webglLost && (
         <div className="absolute inset-0 flex items-center justify-center bg-[#0c0f12]/90 text-sm text-[#a4b0be]">
-          Contexto WebGL pausado. Recarga el visor para reanudar la nube 3D.
+          Contexto WebGL pausado. Recarga el visor para reanudar la bóveda esférica 3D.
         </div>
       )}
 
-      {/* Collapsible Bottom Control Dock (Zero Viewport Occlusion) */}
-      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 w-[min(900px,95%)] flex flex-col items-center pointer-events-none">
-        <button
-          type="button"
-          onClick={() => setDockCollapsed((v) => !v)}
-          className="pointer-events-auto mb-1.5 px-3 py-1 rounded-t-lg bg-[#151a20] border border-b-0 border-white/10 text-[11px] text-[#b4c0ce] hover:text-white flex items-center gap-1.5 cursor-pointer"
-        >
-          {dockCollapsed ? (
-            <>
-              <ChevronUp className="w-3.5 h-3.5 text-[#c8a642]" />
-              <span>Mostrar controles 3D</span>
-            </>
-          ) : (
-            <>
-              <ChevronDown className="w-3.5 h-3.5 text-[#c8a642]" />
-              <span>Ocultar controles</span>
-            </>
-          )}
-        </button>
+      {/* Collapsible Bottom Control Dock (hidden when DAW renders compact top floating toolbar) */}
+      {!hideBottomDock && (
+        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 w-[min(900px,95%)] flex flex-col items-center pointer-events-none">
+          <button
+            type="button"
+            onClick={() => setDockCollapsed((v) => !v)}
+            className="pointer-events-auto mb-1.5 px-3 py-1 rounded-t-lg bg-[#151a20] border border-b-0 border-white/10 text-[11px] text-[#b4c0ce] hover:text-white flex items-center gap-1.5 cursor-pointer"
+          >
+            {dockCollapsed ? (
+              <>
+                <ChevronUp className="w-3.5 h-3.5 text-[#c8a642]" />
+                <span>Mostrar controles 3D</span>
+              </>
+            ) : (
+              <>
+                <ChevronDown className="w-3.5 h-3.5 text-[#c8a642]" />
+                <span>Ocultar controles</span>
+              </>
+            )}
+          </button>
 
-        {!dockCollapsed && (
-          <div className="pointer-events-auto w-full rounded-xl bg-[#151a20]/95 border border-white/10 px-3 py-2.5 flex flex-wrap items-center justify-between gap-3">
-            {/* Tool Mode Segmented Switch */}
-            <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0c0f12] border border-white/[0.06]">
-              {[
-                {id: 'orbit' as ToolMode3D, label: 'Órbita', icon: Orbit},
-                {id: 'click' as ToolMode3D, label: 'Clic', icon: MousePointerClick},
-                {id: 'lasso' as ToolMode3D, label: 'Lazo', icon: Lasso},
-                {id: 'eraser' as ToolMode3D, label: 'Borrador', icon: Eraser},
-              ].map((t) => {
-                const Icon = t.icon;
-                const active = toolMode === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => onToolModeChange(t.id)}
-                    className={`px-2.5 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'bg-[#c8a642] text-[#0c0f12]'
-                        : 'text-[#a4b0be] hover:text-white hover:bg-white/5'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    <span>{t.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Estela, Node Size & Brush/Lasso Radius Sliders */}
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-1.5">
-                <label
-                  htmlFor="lifetime-slider"
-                  className="text-[11px] text-[#a4b0be] whitespace-nowrap"
-                >
-                  Estela
-                </label>
-                <input
-                  id="lifetime-slider"
-                  type="range"
-                  min={0.1}
-                  max={5.0}
-                  step={0.1}
-                  value={lifetimeSeconds}
-                  onChange={(e) => onLifetimeChange(Number(e.target.value))}
-                  className="w-16 accent-[#c8a642] cursor-pointer"
-                />
-                <span className="font-mono text-[11px] text-[#e8ecf1] w-8 text-right tabular-nums">
-                  {lifetimeSeconds.toFixed(1)}s
-                </span>
+          {!dockCollapsed && (
+            <div className="pointer-events-auto w-full rounded-xl bg-[#151a20]/95 border border-white/10 px-3 py-2.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0c0f12] border border-white/[0.06]">
+                {[
+                  {id: 'orbit' as ToolMode3D, label: 'Órbita', icon: Orbit},
+                  {id: 'click' as ToolMode3D, label: 'Clic', icon: MousePointerClick},
+                  {id: 'lasso' as ToolMode3D, label: 'Lazo', icon: Lasso},
+                  {id: 'eraser' as ToolMode3D, label: 'Borrador', icon: Eraser},
+                ].map((t) => {
+                  const Icon = t.icon;
+                  const active = toolMode === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => onToolModeChange(t.id)}
+                      className={`px-2.5 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-[#c8a642] text-[#0c0f12]'
+                          : 'text-[#a4b0be] hover:text-white hover:bg-white/5'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span>{t.label}</span>
+                    </button>
+                  );
+                })}
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <label
-                  htmlFor="nodesize-slider"
-                  className="text-[11px] text-[#a4b0be] whitespace-nowrap"
-                >
-                  Nodo
-                </label>
-                <input
-                  id="nodesize-slider"
-                  type="range"
-                  min={0.3}
-                  max={2.4}
-                  step={0.1}
-                  value={nodeSizeScale}
-                  onChange={(e) => setNodeSizeScale(Number(e.target.value))}
-                  className="w-16 accent-[#c8a642] cursor-pointer"
-                />
-                <span className="font-mono text-[11px] text-[#e8ecf1] w-8 text-right tabular-nums">
-                  {nodeSizeScale.toFixed(1)}x
-                </span>
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <label
-                  htmlFor="brushradius-slider"
-                  className="text-[11px] text-[#a4b0be] whitespace-nowrap"
-                >
-                  Radio
-                </label>
-                <input
-                  id="brushradius-slider"
-                  type="range"
-                  min={6}
-                  max={64}
-                  step={2}
-                  value={brushRadiusPx}
-                  onChange={(e) => setBrushRadiusPx(Number(e.target.value))}
-                  className="w-16 accent-[#c8a642] cursor-pointer"
-                />
-                <span className="font-mono text-[11px] text-[#e8ecf1] w-9 text-right tabular-nums">
-                  {brushRadiusPx}px
-                </span>
-              </div>
-            </div>
-
-            {/* Reassign & Undo Actions */}
-            <div className="flex items-center gap-2">
-              {selectedPointIds.size > 0 && speakers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-3">
                 <div className="flex items-center gap-1.5">
-                  <select
-                    value={reassignTarget}
-                    onChange={(e) => setReassignTarget(e.target.value)}
-                    aria-label="Seleccionar personaje destino"
-                    className="bg-[#0c0f12] border border-white/15 rounded-md px-2 py-1.5 text-xs text-[#e8ecf1] focus:outline-none focus:border-[#c8a642]"
+                  <label
+                    htmlFor="lifetime-slider"
+                    className="text-[11px] text-[#a4b0be] whitespace-nowrap"
                   >
-                    {speakers.map((sp) => (
-                      <option key={sp.id} value={sp.id}>
-                        {sp.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => onReassignPoints(reassignTarget)}
-                    className="px-3 py-1.5 rounded-md bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <UserCheck className="w-3.5 h-3.5" />
-                    <span>Reasignar</span>
-                  </button>
+                    Estela
+                  </label>
+                  <input
+                    id="lifetime-slider"
+                    type="range"
+                    min={0.1}
+                    max={5.0}
+                    step={0.1}
+                    value={lifetimeSeconds}
+                    onChange={(e) => onLifetimeChange(Number(e.target.value))}
+                    className="w-16 accent-[#c8a642] cursor-pointer"
+                  />
+                  <span className="font-mono text-[11px] text-[#e8ecf1] w-8 text-right tabular-nums">
+                    {lifetimeSeconds.toFixed(1)}s
+                  </span>
                 </div>
-              )}
 
-              <button
-                type="button"
-                onClick={onUndo}
-                disabled={!canUndo}
-                title="Deshacer último cambio (Ctrl+Z)"
-                className="px-2.5 py-1.5 rounded-md bg-[#0c0f12] border border-white/10 text-xs text-[#cfd8e3] hover:text-white disabled:opacity-35 flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Undo2 className="w-3.5 h-3.5" />
-                <span>Deshacer</span>
-              </button>
+                <div className="flex items-center gap-1.5">
+                  <label
+                    htmlFor="nodesize-slider"
+                    className="text-[11px] text-[#a4b0be] whitespace-nowrap"
+                  >
+                    Nodo
+                  </label>
+                  <input
+                    id="nodesize-slider"
+                    type="range"
+                    min={0.3}
+                    max={2.4}
+                    step={0.1}
+                    value={nodeSizeScale}
+                    onChange={(e) => setInternalNodeSizeScale(Number(e.target.value))}
+                    className="w-16 accent-[#c8a642] cursor-pointer"
+                  />
+                  <span className="font-mono text-[11px] text-[#e8ecf1] w-8 text-right tabular-nums">
+                    {nodeSizeScale.toFixed(1)}x
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <label
+                    htmlFor="brushradius-slider"
+                    className="text-[11px] text-[#a4b0be] whitespace-nowrap"
+                  >
+                    Radio
+                  </label>
+                  <input
+                    id="brushradius-slider"
+                    type="range"
+                    min={6}
+                    max={64}
+                    step={2}
+                    value={brushRadiusPx}
+                    onChange={(e) => setInternalBrushRadiusPx(Number(e.target.value))}
+                    className="w-16 accent-[#c8a642] cursor-pointer"
+                  />
+                  <span className="font-mono text-[11px] text-[#e8ecf1] w-9 text-right tabular-nums">
+                    {brushRadiusPx}px
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {selectedPointIds.size > 0 && speakers.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={reassignTarget}
+                      onChange={(e) => setReassignTarget(e.target.value)}
+                      aria-label="Seleccionar personaje destino"
+                      className="bg-[#0c0f12] border border-white/15 rounded-md px-2 py-1.5 text-xs text-[#e8ecf1] focus:outline-none focus:border-[#c8a642]"
+                    >
+                      {speakers.map((sp) => (
+                        <option key={sp.id} value={sp.id}>
+                          {sp.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => onReassignPoints(reassignTarget)}
+                      className="px-3 py-1.5 rounded-md bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <UserCheck className="w-3.5 h-3.5" />
+                      <span>Reasignar</span>
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onUndo}
+                  disabled={!canUndo}
+                  title="Deshacer último cambio (Ctrl+Z)"
+                  className="px-2.5 py-1.5 rounded-md bg-[#0c0f12] border border-white/10 text-xs text-[#cfd8e3] hover:text-white disabled:opacity-35 flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  <span>Deshacer</span>
+                </button>
+              </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

@@ -30,16 +30,16 @@ export const QUICK_MANUAL_MODULES: ManualModule[] = [
   {
     id: 'q2',
     number: 'Paso 02',
-    title: 'Prueba de Sonido y Filtros de Rodaje',
-    subtitle: 'Entrena la huella vocal de cada participante y limpia el ruido de set.',
+    title: 'Auto-Diarización Inmediata y Filtros de Rodaje',
+    subtitle: 'Al importar un archivo se generan automáticamente los personajes detectados.',
     sections: [
       {
-        heading: '2.1 Registro de Personajes (Modo Debate)',
-        body: 'En el panel "Personajes y Prueba de Sonido" puedes agregar tantos hablantes como tenga tu escena (+ Agregar Personaje). Graba 5 segundos desde tu micrófono o captura 3 segundos limpios desde el cabezal ("Muestra 3s") para identificar la frecuencia fundamental F0 de cada voz.',
+        heading: '2.1 Detección Automática de Hablantes (F0 + MFCC)',
+        body: 'Nada más cargar un audio o video, el motor ejecuta vad.onnx, speech_sep.onnx y agrupación por huella vocal (F0 + MFCC) creando en la línea de tiempo multipista a todos los hablantes detectados (Personaje 1, Personaje 2, ...) listos para aislar con "S" o exportar en ".WAV". La Prueba de Sonido queda disponible dentro de cada personaje únicamente como opción avanzada voluntaria.',
       },
       {
         heading: '2.2 Activación de Filtros de Limpieza',
-        body: 'Elige el ambiente acústico (Estudio, Calle, Oficina o Pieza con Eco) y activa los interruptores independientes según el problema de tu grabación: Golpes de Boom (< 120 Hz), Roce de Ropa (2–8 kHz), Viento / Popping, Zumbido Eléctrico (50/60 Hz) y Cola de Reverberación.',
+        body: 'En el inspector lateral "Sonido Esencial", elige el ambiente acústico (Estudio, Calle, Oficina o Pieza con Eco) y activa los interruptores independientes según el problema de tu grabación: Golpes de Boom (< 120 Hz), Roce de Ropa (2–8 kHz), Viento / Popping, Zumbido Eléctrico (50/60 Hz) y Cola de Reverberación.',
       },
     ],
   },
@@ -51,11 +51,11 @@ export const QUICK_MANUAL_MODULES: ManualModule[] = [
     sections: [
       {
         heading: '3.1 Comparador A/B y Control de Hablantes',
-        body: 'Alterna en tiempo real entre "A · Original" y "B · Limpio" durante la reproducción. Utiliza los botones S (Solo), Silenciar y el deslizador de nivel de cada personaje para balancear diálogos o exportar una voz aislada.',
+        body: 'Alterna en tiempo real entre "A · Original" y "B · Procesado" durante la reproducción. Utiliza los botones S (Solo), Mute y el botón de descarga .WAV directamente en cada pista de personaje para escuchar o exportar una voz aislada en 1 clic.',
       },
       {
-        heading: '3.2 Exportación Final y Registro de Sesión',
-        body: 'Presiona "Exportar Limpio (.WAV)" para descargar el archivo maestro procesado en PCM de 16 bits sin compresión destructiva. Puedes presionar "Guardar Sesión" para dejar constancia en tu historial académico.',
+        heading: '3.2 Exportación Final WAV y Binaural 24-bit',
+        body: 'Presiona "Exportar Limpio (.WAV)" para descargar el master limpio sin compresión destructiva (en 16 bits estándar o 24 bits / 48 kHz si activaste la mezcla Binaural HRTF). También puedes activar Studio Presence para recuperar brillo vocal y presionar "Guardar" para registrar tu trabajo en D1.',
       },
     ],
   },
@@ -65,16 +65,16 @@ export const ADVANCED_MANUAL_MODULES: ManualModule[] = [
   {
     id: 'a1',
     number: 'Módulo 01',
-    title: 'Acústica Volumétrica y Diarización en Debates',
-    subtitle: 'Lectura geométrica de la nube 3D, formantes vocales y clustering multi-hablante.',
+    title: 'Acústica Volumétrica y Auto-Diarización F0 + MFCC',
+    subtitle: 'Lectura geométrica de la nube 3D, coeficientes MFCC y detección neuronal automática.',
     sections: [
       {
         heading: '1.1 Geometría del Espacio Acústico 3DX',
         body: 'Cada nodo en el visor Three.js codifica una ventana espectral del diálogo: el eje vertical (Y) representa la frecuencia fundamental F0 en Hz; el eje horizontal (X) proyecta el paneo estéreo y brillo tímbrico; y el eje Z despliega la trayectoria temporal con estela configurable entre 0.1s y 5.0s.',
       },
       {
-        heading: '1.2 Diarización por Huella Vocal vs. K-Means Automático',
-        body: 'Cuando registras una Prueba de Sonido (F0 + centroide espectral + razón de formantes), la clasificación asigna cada ventana al hablante con menor distancia euclidiana normalizada. Sin prueba previa, el motor ejecuta agrupamiento K-Means determinista sobre todos los personajes activos de la mesa redonda.',
+        heading: '1.2 Pipeline Automático (vad.onnx + speech_sep.onnx + MFCC)',
+        body: 'Al importar cualquier archivo, ANIDA VOX 3DX ejecuta detección de actividad vocal (vad.onnx), separación de diálogos superpuestos (speech_sep.onnx) y clustering espectral por F0 + 13 coeficientes MFCC para crear y calibrar automáticamente todas las pistas de personajes. Opcionalmente puedes expandir "Prueba de Sonido (Avanzado · Opcional)" para recalibrar manualmente un hablante desde micrófono o muestra de 3 segundos.',
       },
     ],
   },
@@ -86,7 +86,7 @@ export const ADVANCED_MANUAL_MODULES: ManualModule[] = [
     sections: [
       {
         heading: '2.1 Selección por Color y Reasignación con Lazo 3D',
-        body: 'Haz clic sobre el recuadro de color de un personaje para iluminar toda su constelación. Si detectas fragmentos cruzados en un debate, selecciona la herramienta "Lazo" o "Clic" en la barra inferior del visor 3D, encierra los puntos mal asignados, elige el personaje correcto y presiona "Reasignar".',
+        body: 'Haz clic sobre el recuadro de color de un personaje para iluminar toda su constelación. Si detectas fragmentos cruzados en un debate, selecciona la herramienta "Lazo" o "Clic" en la barra flotante superior del visor 3D, encierra los puntos mal asignados, elige el personaje correcto y presiona "Reasignar".',
       },
       {
         heading: '2.2 Pincel Borrador 3D e Historial Deshacer',
@@ -102,7 +102,7 @@ export const ADVANCED_MANUAL_MODULES: ManualModule[] = [
     sections: [
       {
         heading: '3.1 Extractor y Rellenador de Room Tone (Tono de Sala)',
-        body: 'El silencio digital absoluto (-inf dBFS) provoca saltos perceptuales entre cortes de edición. En la pestaña Herramientas, sitúa el cabezal sobre 2 segundos de ambiente limpio de la misma locación, presiona "Capturar 2s de Ambiente" y luego "Rellenar Cortes" para inyectar piso acústico continuo con fundidos cruzados.',
+        body: 'El silencio digital absoluto (-inf dBFS) provoca saltos perceptuales entre cortes de edición. En Sonido Esencial o en la pestaña Herramientas, sitúa el cabezal sobre 2 segundos de ambiente limpio de la misma locación, presiona "Capturar Ambiente 2s" y luego "Rellenar Cortes" para inyectar piso acústico continuo con fundidos cruzados.',
       },
       {
         heading: '3.2 Correlación Cruzada por Forma de Onda',
@@ -113,16 +113,32 @@ export const ADVANCED_MANUAL_MODULES: ManualModule[] = [
   {
     id: 'a4',
     number: 'Módulo 04',
-    title: 'Separación Musical (HPSS) y Estándares LUFS',
+    title: 'Separación Musical (ONNX/HPSS) y Estándares LUFS',
     subtitle: 'Descomposición de stems en 4 pistas, escucha crítica y entrega broadcast.',
     sections: [
       {
-        heading: '4.1 Separador Musical 3D (HPSS + Mid/Side)',
-        body: 'En "Separador Musical", el motor combina descomposición Armónico-Percusiva (HPSS), análisis Mid/Side y bancos de filtros para aislar Voz Principal, Percusión / Batería, Bajo e Instrumental. Ajusta Solo, Mute y volumen en tiempo real sobre el escenario 3D y descarga cada stem en WAV.',
+        heading: '4.1 Separador Musical 3D (UVR-MDX-NET + HPSS)',
+        body: 'En "Separador Musical", el motor utiliza inferencia neuronal UVR-MDX-NET-Inst_HQ_5 en WASM (con respaldo HPSS + Mid/Side) para aislar Voz Principal, Percusión / Batería, Bajo e Instrumental. Ajusta Solo, Mute, volumen y posición binaural HRTF de cada stem y descarga cada pista en WAV de 16 o 24 bits.',
       },
       {
         heading: '4.2 Normalización LUFS (-14 / -23 / -24 LUFS) y Monitor Check',
         body: 'Mide la sonoridad integrada bajo ponderación K (ITU-R BS.1770) y normaliza con techo True Peak a -1.0 dBTP según destino: -14 LUFS (YouTube/Web), -23 LUFS (TV Broadcast EBU R128) o -24 LUFS (Cine DCP). Verifica compatibilidad en Celular, Televisor y Suma Mono observando el medidor de correlación de fase.',
+      },
+    ],
+  },
+  {
+    id: 'a5',
+    number: 'Módulo 05',
+    title: 'Mezcla Espacial Binaural 3D (HRTF) y Resíntesis Vocal',
+    subtitle: 'Posicionamiento psicoacústico con audífonos y reconstrucción armónica Studio Presence.',
+    sections: [
+      {
+        heading: '5.1 Posicionamiento Binaural HRTF (Azimut, Elevación y Distancia)',
+        body: 'En el inspector lateral "Sonido Esencial", selecciona cualquier personaje (o stem musical) y activa "HRTF ON". Arrastra el nodo en el Radar Binaural 3D para ubicar la voz en Azimut (-180° a +180°), Elevación (-45° a +45°) y Distancia (0.5 m a 5.0 m). El motor Web Audio calcula diferencias interaurales de tiempo, nivel y filtrado de pabellón auditivo, exportando un master estéreo binaural en WAV de 24 bits / 48 kHz.',
+      },
+      {
+        heading: '5.2 Resíntesis Armónica Vocal (Studio Presence 0–100%)',
+        body: 'Cuando una voz fue grabada fuera de eje o con micrófono distante, sube el deslizador "Studio Presence". Guiado por la máscara de actividad vocal (VAD) para no levantar el ruido de fondo durante pausas, el sintetizador no lineal reconstruye armónicos superiores de presencia y aire (3.5–10 kHz) junto con cuerpo y calidez de proximidad (110–220 Hz).',
       },
     ],
   },

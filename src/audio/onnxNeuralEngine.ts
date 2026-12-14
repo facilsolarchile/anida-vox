@@ -27,6 +27,9 @@ export interface NeuralSlotTelemetry {
   status: NeuralEngineStatus;
   source: 'none' | 'r2' | 'local';
   fileName?: string;
+  progressPct?: number;
+  loadedMb?: number;
+  totalMb?: number;
   detail: string;
 }
 
@@ -196,7 +199,7 @@ export async function ensureOnnxRuntime(): Promise<OrtModule | null> {
       const mod = (await Promise.race([
         import(/* @vite-ignore */ ONNX_CDN_URL),
         new Promise<never>((_, reject) =>
-          window.setTimeout(() => reject(new Error('ORT CDN timeout')), 4500),
+          window.setTimeout(() => reject(new Error('ORT CDN timeout')), 9000),
         ),
       ])) as OrtModule;
 
@@ -210,7 +213,7 @@ export async function ensureOnnxRuntime(): Promise<OrtModule | null> {
         return mod;
       }
     } catch {
-      // Fallback gracefully to deterministic DSP
+      runtimePromise = null;
     }
     telemetryState.runtimeReady = false;
     emitTelemetry();
@@ -221,8 +224,18 @@ export async function ensureOnnxRuntime(): Promise<OrtModule | null> {
 }
 
 /**
- * Probes Cloudflare R2 /api/media/*.onnx endpoints safely without blocking or
- * downloading full model weights until inference is needed.
+ * Starts non-blocking background download + WASM initialization of /api/media/speech_sep.onnx
+ * while streaming real download percentage to NeuralTelemetrySnapshot.
+ */
+export async function preloadNeuralSpeechSep(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const ctx = await getOrCreateSession('speech_sep', 180000);
+  return Boolean(ctx);
+}
+
+/**
+ * Probes Cloudflare R2 /api/media/*.onnx endpoints without blocking the UI,
+ * and kicks off immediate non-blocking background streaming preload of speech_sep.onnx.
  */
 export async function probeR2NeuralModels(): Promise<void> {
   if (typeof window === 'undefined') return;
@@ -230,14 +243,19 @@ export async function probeR2NeuralModels(): Promise<void> {
 
   probePromise = (async () => {
     await ensureOnnxRuntime();
-    const keys: NeuralSlotKey[] = ['speech_sep', 'denoise', 'vad', 'music_sep'];
 
+    // Prioritize MossFormer2 speech_sep.onnx: immediately start non-blocking background preload with progress
+    if (!localSessionOverrides.has('speech_sep')) {
+      void preloadNeuralSpeechSep();
+    }
+
+    const probeOnlyKeys: NeuralSlotKey[] = ['denoise', 'vad', 'music_sep'];
     await Promise.all(
-      keys.map(async (key) => {
+      probeOnlyKeys.map(async (key) => {
         if (localSessionOverrides.has(key)) return;
         const slot = telemetryState.slots[key];
         const controller = new AbortController();
-        const timer = window.setTimeout(() => controller.abort(), 2800);
+        const timer = window.setTimeout(() => controller.abort(), 3800);
         try {
           const res = await fetch(slot.r2Url, {
             method: 'GET',
@@ -245,7 +263,6 @@ export async function probeR2NeuralModels(): Promise<void> {
             signal: controller.signal,
           });
           const ct = (res.headers.get('content-type') || '').toLowerCase();
-          // Abort stream immediately so large models are not downloaded during probe
           controller.abort();
           if (res.ok && !ct.includes('text/html') && !ct.includes('application/json')) {
             updateSlotTelemetry(key, {
@@ -254,6 +271,9 @@ export async function probeR2NeuralModels(): Promise<void> {
               detail: 'Listo en Cloudflare R2 (WASM)',
             });
           } else {
+            if (!localSessionOverrides.has(key) && (res.status === 404 || res.status === 503)) {
+              sessionCache.set(key, Promise.resolve(null));
+            }
             updateSlotTelemetry(key, {
               status: 'fallback',
               source: 'none',
@@ -261,11 +281,11 @@ export async function probeR2NeuralModels(): Promise<void> {
             });
           }
         } catch (err) {
-          // If aborted after receiving valid headers it was handled above; otherwise offline/timeout
           if (telemetryState.slots[key].status === 'idle') {
-            const msg = err instanceof Error && err.name === 'AbortError'
-              ? 'Respaldo DSP activo (timeout R2)'
-              : 'Respaldo DSP activo';
+            const msg =
+              err instanceof Error && err.name === 'AbortError'
+                ? 'Respaldo DSP activo (timeout R2)'
+                : 'Respaldo DSP activo';
             updateSlotTelemetry(key, {
               status: 'fallback',
               source: 'none',
@@ -336,9 +356,88 @@ export async function loadLocalOnnxModel(
   }
 }
 
+async function fetchOnnxBytesWithProgress(
+  slot: NeuralSlotKey,
+  r2Url: string,
+  timeoutMs: number,
+): Promise<{bytes: Uint8Array | null; permanentMissing: boolean}> {
+  const controller = new AbortController();
+  let timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const resetStallTimer = () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => controller.abort(), Math.max(30000, timeoutMs));
+  };
+
+  try {
+    const res = await fetch(r2Url, {signal: controller.signal});
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || ct.includes('text/html') || ct.includes('application/json')) {
+      return {
+        bytes: null,
+        permanentMissing: res.status === 404 || res.status === 400 || res.status === 503,
+      };
+    }
+
+    const contentLength = Number(res.headers.get('content-length') || 0);
+    const totalMb = contentLength > 0 ? Number((contentLength / (1024 * 1024)).toFixed(1)) : undefined;
+
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      let lastUiEmit = 0;
+
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          received += value.byteLength;
+          resetStallTimer();
+
+          const now = Date.now();
+          if (now - lastUiEmit >= 160) {
+            lastUiEmit = now;
+            const loadedMb = Number((received / (1024 * 1024)).toFixed(1));
+            const progressPct =
+              contentLength > 0
+                ? Math.min(99, Math.round((received / contentLength) * 100))
+                : undefined;
+            updateSlotTelemetry(slot, {
+              status: 'loading',
+              progressPct,
+              loadedMb,
+              totalMb,
+              detail:
+                progressPct !== undefined && totalMb
+                  ? `Descargando ${progressPct}% (${loadedMb} / ${totalMb} MB)`
+                  : `Descargando (${loadedMb} MB)...`,
+            });
+          }
+        }
+      }
+
+      const bytes = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return {bytes, permanentMissing: false};
+    }
+
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return {bytes, permanentMissing: false};
+  } catch {
+    return {bytes: null, permanentMissing: false};
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function getOrCreateSession(
   slot: NeuralSlotKey,
-  timeoutMs = 12000,
+  timeoutMs = slot === 'speech_sep' ? 180000 : 45000,
 ): Promise<{ort: OrtModule; session: OrtSession} | null> {
   const ort = await ensureOnnxRuntime();
   if (!ort) return null;
@@ -354,26 +453,45 @@ async function getOrCreateSession(
     promise = (async () => {
       updateSlotTelemetry(slot, {
         status: 'loading',
-        detail: `Descargando ${r2Url}...`,
+        progressPct: 0,
+        detail: `Conectando con ${r2Url}...`,
       });
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+      const {bytes, permanentMissing} = await fetchOnnxBytesWithProgress(slot, r2Url, timeoutMs);
+      if (!bytes || bytes.byteLength < 64) {
+        if (!permanentMissing) {
+          sessionCache.delete(slot);
+        }
+        updateSlotTelemetry(slot, {
+          status: 'fallback',
+          source: 'none',
+          progressPct: undefined,
+          detail: permanentMissing
+            ? 'Respaldo DSP activo (R2 sin modelo)'
+            : 'Respaldo DSP activo (descarga interrumpida)',
+        });
+        return null;
+      }
+
       try {
-        const res = await fetch(r2Url, {signal: controller.signal});
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (!res.ok || ct.includes('text/html') || ct.includes('application/json')) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (bytes.byteLength < 64) {
-          throw new Error('Modelo ONNX vacío');
-        }
+        const mb = Number((bytes.byteLength / (1024 * 1024)).toFixed(1));
+        updateSlotTelemetry(slot, {
+          status: 'loading',
+          progressPct: 100,
+          loadedMb: mb,
+          totalMb: mb,
+          detail: `Inicializando WASM (${mb} MB)...`,
+        });
+
         const session = await ort.InferenceSession.create(bytes, {
           executionProviders: ['wasm'],
         });
         updateSlotTelemetry(slot, {
           status: 'active',
           source: 'r2',
+          progressPct: 100,
+          loadedMb: mb,
+          totalMb: mb,
           detail: `Activo R2 (${session.inputNames[0] || 'input'})`,
         });
         return session;
@@ -381,11 +499,10 @@ async function getOrCreateSession(
         updateSlotTelemetry(slot, {
           status: 'fallback',
           source: 'none',
+          progressPct: undefined,
           detail: 'Respaldo DSP activo',
         });
         return null;
-      } finally {
-        window.clearTimeout(timer);
       }
     })();
     sessionCache.set(slot, promise);
@@ -495,6 +612,25 @@ export function buildChunkRanges16k(
   return ranges;
 }
 
+function quickZeroCrossingAndEnergy(buf: Float32Array): {energy: number; zcr: number} {
+  let e = 0;
+  let zc = 0;
+  const step = Math.max(1, Math.floor(buf.length / 4000));
+  let prev = buf[0] || 0;
+  let count = 0;
+  for (let i = step; i < buf.length; i += step) {
+    const v = buf[i];
+    e += v * v;
+    if ((v >= 0 && prev < 0) || (v < 0 && prev >= 0)) zc++;
+    prev = v;
+    count++;
+  }
+  return {
+    energy: e / Math.max(1, count),
+    zcr: zc / Math.max(1, count),
+  };
+}
+
 function stitchSeparatedBlocksHann(
   blocks: Array<{start: number; validLen: number; ch0: Float32Array; ch1: Float32Array}>,
   totalSamples16k: number,
@@ -504,30 +640,67 @@ function stitchSeparatedBlocksHann(
   const out1 = new Float32Array(totalSamples16k);
   const weightSum = new Float32Array(totalSamples16k);
 
+  let zcrSum0 = 0;
+  let zcrWeight0 = 0;
+  let zcrSum1 = 0;
+  let zcrWeight1 = 0;
+
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
     let s0 = blk.ch0;
     let s1 = blk.ch1;
 
-    // Resolve permutation invariance across consecutive 4s blocks using correlation on 1s overlap
+    // Resolve permutation invariance across consecutive 4s blocks using correlation on 1s overlap,
+    // falling back to running speaker ZCR brightness profile if the 1s boundary is silent.
     if (bIdx > 0) {
       const ovEnd = Math.min(blk.validLen, overlapSamples);
       let sameCorr = 0;
       let swapCorr = 0;
+      let ovEnergy = 0;
       for (let i = 0; i < ovEnd; i++) {
         const gIdx = blk.start + i;
         const w = weightSum[gIdx];
         if (w > 1e-6) {
           const prev0 = out0[gIdx] / w;
           const prev1 = out1[gIdx] / w;
+          ovEnergy += prev0 * prev0 + prev1 * prev1 + s0[i] * s0[i] + s1[i] * s1[i];
           sameCorr += prev0 * s0[i] + prev1 * s1[i];
           swapCorr += prev0 * s1[i] + prev1 * s0[i];
         }
       }
-      if (swapCorr > sameCorr) {
-        s0 = blk.ch1;
-        s1 = blk.ch0;
+
+      if (ovEnergy > 0.02) {
+        if (swapCorr > sameCorr) {
+          s0 = blk.ch1;
+          s1 = blk.ch0;
+        }
+      } else if (zcrWeight0 > 0 && zcrWeight1 > 0) {
+        const refZcr0 = zcrSum0 / zcrWeight0;
+        const refZcr1 = zcrSum1 / zcrWeight1;
+        const st0 = quickZeroCrossingAndEnergy(s0);
+        const st1 = quickZeroCrossingAndEnergy(s1);
+        const sameCost =
+          (st0.energy > 1e-4 ? Math.abs(st0.zcr - refZcr0) : 0) +
+          (st1.energy > 1e-4 ? Math.abs(st1.zcr - refZcr1) : 0);
+        const swapCost =
+          (st1.energy > 1e-4 ? Math.abs(st1.zcr - refZcr0) : 0) +
+          (st0.energy > 1e-4 ? Math.abs(st0.zcr - refZcr1) : 0);
+        if (swapCost + 0.015 < sameCost) {
+          s0 = blk.ch1;
+          s1 = blk.ch0;
+        }
       }
+    }
+
+    const st0 = quickZeroCrossingAndEnergy(s0);
+    const st1 = quickZeroCrossingAndEnergy(s1);
+    if (st0.energy > 1e-4) {
+      zcrSum0 += st0.zcr * st0.energy;
+      zcrWeight0 += st0.energy;
+    }
+    if (st1.energy > 1e-4) {
+      zcrSum1 += st1.zcr * st1.energy;
+      zcrWeight1 += st1.energy;
     }
 
     const hasPrev = bIdx > 0;
@@ -563,20 +736,33 @@ function stitchSeparatedBlocksHann(
 }
 
 /**
- * 1. Neural Speech Separation (/api/media/speech_sep.onnx — MossFormer2 SS 16K)
- * Resamples mono to 16 kHz, splits into exact [1, 64000] 4-second blocks with 1-second
- * Hann overlap, extracts 2 separated sources, and resamples back to source sampleRate.
+ * 1A. Raw Neural Speech Separation (/api/media/speech_sep.onnx — MossFormer2 SS 16K)
+ * Runs immediately upon media import without requiring pre-configured speaker characters.
  */
-export async function runNeuralSpeechSeparation(
+export async function runNeuralSpeechSeparationRaw(
   monoInput: Float32Array,
   sr: number,
-  speakers: SpeakerCharacter[],
-  points: AudioPoint3D[],
+  options?: {waitIfLoadingMs?: number},
 ): Promise<{
   usedNeural: boolean;
-  streamsBySpeakerId: Map<string, Float32Array>;
+  streamA: Float32Array;
+  streamB: Float32Array;
 } | null> {
-  const ctx = await getOrCreateSession('speech_sep');
+  let ctx: {ort: OrtModule; session: OrtSession} | null = null;
+  const slotStatus = telemetryState.slots.speech_sep.status;
+
+  if (slotStatus === 'loading' && (options?.waitIfLoadingMs ?? 0) >= 0) {
+    const waitMs = options?.waitIfLoadingMs ?? 1200;
+    if (waitMs > 0) {
+      ctx = await Promise.race([
+        getOrCreateSession('speech_sep', 180000),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), waitMs)),
+      ]);
+    }
+    if (!ctx) return null;
+  } else {
+    ctx = await getOrCreateSession('speech_sep', 180000);
+  }
   if (!ctx) return null;
 
   const {ort, session} = ctx;
@@ -605,26 +791,31 @@ export async function runNeuralSpeechSeparation(
       const results = await session.run(feeds);
       const outKeys = session.outputNames.length > 0 ? session.outputNames : Object.keys(results);
 
-      let ch0 = new Float32Array(BLOCK_SAMPLES);
-      let ch1 = new Float32Array(BLOCK_SAMPLES);
+      const ch0 = new Float32Array(BLOCK_SAMPLES);
+      const ch1 = new Float32Array(BLOCK_SAMPLES);
 
-      if (outKeys.length >= 2) {
-        const d0 = results[outKeys[0]]?.data as Float32Array;
-        const d1 = results[outKeys[1]]?.data as Float32Array;
-        if (d0 && d1) {
-          ch0.set(d0.subarray(0, BLOCK_SAMPLES));
-          ch1.set(d1.subarray(0, BLOCK_SAMPLES));
-        }
-      } else if (outKeys.length === 1) {
-        const outTensor = results[outKeys[0]];
+      const src0Key =
+        outKeys.find((k) => /^source_?0$/i.test(k)) ||
+        outKeys.find((k) => /^(spk|s)_?0$/i.test(k)) ||
+        outKeys[0];
+      const src1Key =
+        outKeys.find((k) => /^source_?1$/i.test(k)) ||
+        outKeys.find((k) => /^(spk|s)_?1$/i.test(k)) ||
+        outKeys[1];
+
+      if (src0Key && src1Key && src0Key !== src1Key && results[src0Key] && results[src1Key]) {
+        const d0 = results[src0Key].data as Float32Array;
+        const d1 = results[src1Key].data as Float32Array;
+        ch0.set(d0.subarray(0, Math.min(BLOCK_SAMPLES, d0.length)));
+        ch1.set(d1.subarray(0, Math.min(BLOCK_SAMPLES, d1.length)));
+      } else if (outKeys.length >= 1) {
+        const outTensor = results[src0Key || outKeys[0]];
         const data = outTensor.data as Float32Array;
         const dims = outTensor.dims;
-        if (dims.length === 3 && dims[1] === 2) {
-          // [1, 2, 64000]
+        if ((dims.length === 3 && dims[1] === 2) || (dims.length === 2 && dims[0] === 2)) {
           ch0.set(data.subarray(0, BLOCK_SAMPLES));
           ch1.set(data.subarray(BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
-        } else if (dims.length === 3 && dims[2] === 2) {
-          // [1, 64000, 2]
+        } else if ((dims.length === 3 && dims[2] === 2) || (dims.length === 2 && dims[1] === 2)) {
           for (let i = 0; i < BLOCK_SAMPLES; i++) {
             ch0[i] = data[i * 2];
             ch1[i] = data[i * 2 + 1];
@@ -633,7 +824,7 @@ export async function runNeuralSpeechSeparation(
           ch0.set(data.subarray(0, BLOCK_SAMPLES));
           ch1.set(data.subarray(BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
         } else {
-          ch0.set(data.subarray(0, BLOCK_SAMPLES));
+          ch0.set(data.subarray(0, Math.min(BLOCK_SAMPLES, data.length)));
           for (let i = 0; i < BLOCK_SAMPLES; i++) {
             ch1[i] = blockData[i] - ch0[i];
           }
@@ -652,48 +843,28 @@ export async function runNeuralSpeechSeparation(
     const streamA = resampleFloat32(stitched0, TARGET_SR, sr, monoInput.length);
     const streamB = resampleFloat32(stitched1, TARGET_SR, sr, monoInput.length);
 
-    // Match separated streams to Speaker 1 and Speaker 2 using point activity correlation
-    const spk0 = speakers[0];
-    const spk1 = speakers[1];
-    const streamsBySpeakerId = new Map<string, Float32Array>();
-
-    if (spk0 && spk1) {
-      let spk0OnA = 0;
-      let spk0OnB = 0;
-      let spk1OnA = 0;
-      let spk1OnB = 0;
-      const stepSamples = Math.max(1, Math.round(sr * 0.01));
-
-      for (const pt of points) {
-        if (pt.erased) continue;
-        const idx = Math.min(monoInput.length - 1, Math.max(0, Math.round(pt.time * sr)));
-        let eA = 0;
-        let eB = 0;
-        const end = Math.min(monoInput.length, idx + stepSamples);
-        for (let i = idx; i < end; i++) {
-          eA += streamA[i] * streamA[i];
-          eB += streamB[i] * streamB[i];
-        }
-        if (pt.speakerId === spk0.id) {
-          spk0OnA += eA;
-          spk0OnB += eB;
-        } else if (pt.speakerId === spk1.id) {
-          spk1OnA += eA;
-          spk1OnB += eB;
-        }
+    // Validate that streams are finite and genuinely distinct before marking neural active
+    let eA = 0;
+    let eB = 0;
+    let dot = 0;
+    const step = Math.max(1, Math.floor(streamA.length / 4000));
+    for (let i = 0; i < streamA.length; i += step) {
+      const a = streamA[i];
+      const b = streamB[i];
+      if (!Number.isFinite(a) || !Number.isFinite(b)) {
+        throw new Error('Salida neuronal inválida');
       }
-
-      const alignScoreDirect = spk0OnA + spk1OnB;
-      const alignScoreSwapped = spk0OnB + spk1OnA;
-      if (alignScoreSwapped > alignScoreDirect) {
-        streamsBySpeakerId.set(spk0.id, streamB);
-        streamsBySpeakerId.set(spk1.id, streamA);
-      } else {
-        streamsBySpeakerId.set(spk0.id, streamA);
-        streamsBySpeakerId.set(spk1.id, streamB);
-      }
-    } else if (spk0) {
-      streamsBySpeakerId.set(spk0.id, streamA);
+      eA += a * a;
+      eB += b * b;
+      dot += a * b;
+    }
+    const corr = Math.abs(dot) / (Math.sqrt(eA * eB) + 1e-8);
+    if ((eA < 1e-6 && eB < 1e-6) || corr > 0.94) {
+      updateSlotTelemetry('speech_sep', {
+        status: 'fallback',
+        detail: 'Canales sin separación neural · Respaldo DSP STFT',
+      });
+      return null;
     }
 
     updateSlotTelemetry('speech_sep', {
@@ -701,7 +872,7 @@ export async function runNeuralSpeechSeparation(
       detail: `${ranges.length} bloque(s) [1, 64000] @ 16kHz + Hann`,
     });
 
-    return {usedNeural: true, streamsBySpeakerId};
+    return {usedNeural: true, streamA, streamB};
   } catch {
     updateSlotTelemetry('speech_sep', {
       status: 'fallback',
@@ -709,6 +880,68 @@ export async function runNeuralSpeechSeparation(
     });
     return null;
   }
+}
+
+/**
+ * 1B. Neural Speech Separation aligned to discovered/existing SpeakerCharacter tracks
+ */
+export async function runNeuralSpeechSeparation(
+  monoInput: Float32Array,
+  sr: number,
+  speakers: SpeakerCharacter[],
+  points: AudioPoint3D[],
+): Promise<{
+  usedNeural: boolean;
+  streamsBySpeakerId: Map<string, Float32Array>;
+} | null> {
+  const raw = await runNeuralSpeechSeparationRaw(monoInput, sr);
+  if (!raw) return null;
+
+  const {streamA, streamB} = raw;
+  const spk0 = speakers[0];
+  const spk1 = speakers[1];
+  const streamsBySpeakerId = new Map<string, Float32Array>();
+
+  if (spk0 && spk1) {
+    let spk0OnA = 0;
+    let spk0OnB = 0;
+    let spk1OnA = 0;
+    let spk1OnB = 0;
+    const stepSamples = Math.max(1, Math.round(sr * 0.01));
+
+    for (const pt of points) {
+      if (pt.erased) continue;
+      const idx = Math.min(monoInput.length - 1, Math.max(0, Math.round(pt.time * sr)));
+      let eA = 0;
+      let eB = 0;
+      const end = Math.min(monoInput.length, idx + stepSamples);
+      for (let i = idx; i < end; i++) {
+        eA += streamA[i] * streamA[i];
+        eB += streamB[i] * streamB[i];
+      }
+      if (pt.speakerId === spk0.id) {
+        spk0OnA += eA;
+        spk0OnB += eB;
+      } else if (pt.speakerId === spk1.id) {
+        spk1OnA += eA;
+        spk1OnB += eB;
+      }
+    }
+
+    const alignScoreDirect = spk0OnA + spk1OnB;
+    const alignScoreSwapped = spk0OnB + spk1OnA;
+    if (alignScoreSwapped > alignScoreDirect) {
+      streamsBySpeakerId.set(spk0.id, streamB);
+      streamsBySpeakerId.set(spk1.id, streamA);
+    } else {
+      streamsBySpeakerId.set(spk0.id, streamA);
+      streamsBySpeakerId.set(spk1.id, streamB);
+    }
+  } else if (spk0) {
+    streamsBySpeakerId.set(spk0.id, streamA);
+  }
+
+  return {usedNeural: true, streamsBySpeakerId};
 }
 
 /**

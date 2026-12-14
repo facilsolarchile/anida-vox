@@ -230,7 +230,7 @@ export function findBestHarmonicComb(
       }
 
       const weight = (1 / Math.pow(m, 1.1)) * collisionFactor;
-      if (m === 1) fundEnergy = localPeak;
+      if (m === 1) fundEnergy = localPeak * collisionFactor;
       if (m % 2 === 1) {
         oddEnergy += localPeak * weight;
       } else {

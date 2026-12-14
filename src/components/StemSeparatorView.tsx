@@ -1,17 +1,26 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {Download, Music4, Pause, Play, Sparkles, Volume2, VolumeX} from 'lucide-react';
-import {StemTrack} from '../types';
+import {Compass, Download, Music4, Pause, Play, Sparkles, Volume2, VolumeX} from 'lucide-react';
+import {BinauralPosition, StemTrack} from '../types';
 import {
   audioBufferToWavBlob,
   createDemoMusicMixBuffer,
   getAudioContext,
   getNeuralTelemetrySnapshot,
   NeuralTelemetrySnapshot,
+  renderBinauralStemsBuffer,
   separateMusicStems,
   subscribeNeuralTelemetry,
   triggerBlobDownload,
 } from '../utils/audioDsp';
+import {BinauralRadar3D} from './BinauralRadar3D';
 import {StemStage3D} from './StemStage3D';
+
+const DEFAULT_STEM_BINAURAL: Record<StemTrack['id'], BinauralPosition> = {
+  voz: {enabled: false, azimuthDeg: 0, elevationDeg: 8, distanceM: 1.2},
+  percusion: {enabled: false, azimuthDeg: -38, elevationDeg: -6, distanceM: 2.1},
+  bajo: {enabled: false, azimuthDeg: 18, elevationDeg: -14, distanceM: 2.4},
+  instrumental: {enabled: false, azimuthDeg: 48, elevationDeg: 6, distanceM: 2.8},
+};
 
 interface StemSeparatorViewProps {
   activeBuffer: AudioBuffer | null;
@@ -26,6 +35,11 @@ export const StemSeparatorView: React.FC<StemSeparatorViewProps> = ({
   const [processing, setProcessing] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [sourceLabel, setSourceLabel] = useState('');
+  const [binauralMap, setBinauralMap] = useState<Record<StemTrack['id'], BinauralPosition>>(
+    DEFAULT_STEM_BINAURAL,
+  );
+  const [selectedStemId, setSelectedStemId] = useState<StemTrack['id']>('voz');
+  const [exportingBinaural, setExportingBinaural] = useState(false);
   const [neuralTelemetry, setNeuralTelemetry] = useState<NeuralTelemetrySnapshot>(() =>
     getNeuralTelemetrySnapshot(),
   );
@@ -134,9 +148,31 @@ export const StemSeparatorView: React.FC<StemSeparatorViewProps> = ({
   };
 
   const handleDownloadStem = (stem: StemTrack) => {
-    const blob = audioBufferToWavBlob(stem.buffer);
-    triggerBlobDownload(blob, `ANIDA_Stem_${stem.id}.wav`);
+    const blob = audioBufferToWavBlob(stem.buffer, 24);
+    triggerBlobDownload(blob, `ANIDA_Stem_${stem.id}_24bit.wav`);
     onLogProject(`Descarga Stem: ${stem.name}`, stem.buffer.duration);
+  };
+
+  const handleExportBinauralMix = async () => {
+    if (stems.length === 0) return;
+    setExportingBinaural(true);
+    try {
+      const enabledMap = {
+        ...binauralMap,
+        voz: {...binauralMap.voz, enabled: true},
+        percusion: {...binauralMap.percusion, enabled: true},
+        bajo: {...binauralMap.bajo, enabled: true},
+        instrumental: {...binauralMap.instrumental, enabled: true},
+      };
+      const mix = await renderBinauralStemsBuffer(stems, enabledMap, 48000);
+      if (mix) {
+        const blob = audioBufferToWavBlob(mix, 24);
+        triggerBlobDownload(blob, 'ANIDA_Stems_Binaural_HRTF_24bit_48k.wav');
+        onLogProject('Mezcla Binaural Stems HRTF 24-bit', mix.duration);
+      }
+    } finally {
+      setExportingBinaural(false);
+    }
   };
 
   return (
@@ -286,6 +322,75 @@ export const StemSeparatorView: React.FC<StemSeparatorViewProps> = ({
                 </button>
               </div>
             ))}
+          </div>
+
+          {/* 3D Binaural HRTF Stem Spatialization Radar */}
+          <div className="rounded-xl bg-[#151a20] border border-white/[0.08] p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+            <div className="lg:col-span-5 space-y-2.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#e8ecf1]">
+                <Compass className="w-4 h-4 text-[#c8a642]" />
+                <span>Espacializador Binaural 3D de Stems (HRTF)</span>
+              </div>
+              <p className="text-xs text-[#8f9baa]">
+                Selecciona un stem y arrástralo en el radar para posicionar la mezcla en 360° con{' '}
+                <span className="font-mono text-[#cfd8e3]">panningModel: HRTF</span>.
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {stems.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setSelectedStemId(s.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer border ${
+                      selectedStemId === s.id
+                        ? 'bg-[#1e252e] border-[#c8a642] text-[#f5dfa0]'
+                        : 'bg-[#0c0f12] border-white/10 text-[#9aa6b4] hover:text-white'
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-full" style={{backgroundColor: s.color}} />
+                    <span>{s.name}</span>
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={exportingBinaural}
+                onClick={handleExportBinauralMix}
+                className="px-3.5 py-2 rounded-lg bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] text-xs font-semibold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {exportingBinaural
+                    ? 'Renderizando Binaural 48 kHz...'
+                    : 'Exportar Mezcla Stems Binaural (24-bit / 48 kHz)'}
+                </span>
+              </button>
+            </div>
+
+            <div className="lg:col-span-7">
+              {(() => {
+                const activeStem = stems.find((s) => s.id === selectedStemId) || stems[0];
+                if (!activeStem) return null;
+                return (
+                  <BinauralRadar3D
+                    value={binauralMap[activeStem.id]}
+                    activeColor={activeStem.color}
+                    activeLabel={activeStem.name}
+                    otherSources={stems
+                      .filter((s) => s.id !== activeStem.id)
+                      .map((s) => ({
+                        id: s.id,
+                        name: s.name,
+                        color: s.color,
+                        binaural: {...binauralMap[s.id], enabled: true},
+                      }))}
+                    onChange={(next) =>
+                      setBinauralMap((prev) => ({...prev, [activeStem.id]: next}))
+                    }
+                  />
+                );
+              })()}
+            </div>
           </div>
         </div>
       )}

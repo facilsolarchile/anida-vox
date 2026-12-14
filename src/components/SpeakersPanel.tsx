@@ -369,7 +369,7 @@ export const SpeakersPanel: React.FC<SpeakersPanelProps> = ({
                       <span className="text-[#b8c2ce]">Atenuación Turnos Ajenos</span>
                       <span className="font-mono text-[#f5dfa0] tabular-nums">
                         {sp.otherTurnAttenuationDb <= -60
-                          ? '-60 dB (Silencio)'
+                          ? 'Silencio total (0.0)'
                           : `${sp.otherTurnAttenuationDb} dB`}
                       </span>
                     </div>

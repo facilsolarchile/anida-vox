@@ -4,15 +4,24 @@ import {
   loadLocalOnnxModel,
   ONNX_EXECUTION_OPTIONS,
   probeR2NeuralModels,
+  resampleFloat32,
   runNeuralMusicSeparation,
+  runNeuralSpeechSeparation,
   subscribeNeuralTelemetry,
 } from '../audio/onnxNeuralEngine';
-import {LoudnessMetrics, LufsPreset, StemTrack} from '../types';
+import {binauralSphericalToCartesian} from '../audio/separationEngine';
+import {BinauralPosition, LoudnessMetrics, LufsPreset, StemTrack} from '../types';
 export type {NeuralSlotKey, NeuralTelemetrySnapshot} from '../audio/onnxNeuralEngine';
+export type {AutoImportAnalysisResult} from '../audio/separationEngine';
 export {
+  autoAnalyzeImportedAudio,
+  binauralSphericalToCartesian,
+  computeGainReductionTelemetry,
   extractAudioPoints3D,
   extractAudioPoints3DWithNeural,
   extractVoiceFingerprintFromBuffer,
+  renderAllSpeakerIsolatedBuffers,
+  renderBinauralMaster48k,
   renderCleanedAudioBuffer,
   renderIsolatedSpeakerBuffer,
 } from '../audio/separationEngine';
@@ -21,6 +30,7 @@ export {
   loadLocalOnnxModel,
   ONNX_EXECUTION_OPTIONS,
   probeR2NeuralModels,
+  runNeuralSpeechSeparation,
   subscribeNeuralTelemetry,
 };
 
@@ -645,15 +655,77 @@ export function computePhaseCorrelation(buffer: AudioBuffer, timeSec: number): n
 }
 
 /**
- * Encodes any AudioBuffer into a downloadable 16-bit PCM WAV Blob.
+ * Renders stems through Web Audio HRTF PannerNodes at 48 kHz for 24-bit binaural export.
  */
-export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
+export async function renderBinauralStemsBuffer(
+  stems: StemTrack[],
+  binauralMap: Record<StemTrack['id'], BinauralPosition>,
+  targetSr = 48000,
+): Promise<AudioBuffer | null> {
+  if (stems.length === 0) return null;
+  const anySolo = stems.some((s) => s.solo);
+  const activeStems = stems.filter((s) => (anySolo ? s.solo && !s.muted : !s.muted));
+  if (activeStems.length === 0) return null;
+
+  const refBuf = activeStems[0].buffer;
+  const srcSr = refBuf.sampleRate;
+  const targetLen =
+    targetSr === srcSr
+      ? refBuf.length
+      : Math.max(1, Math.round((refBuf.length * targetSr) / srcSr));
+
+  const offline = new OfflineAudioContext(2, targetLen, targetSr);
+  for (const stem of activeStems) {
+    const ch0 = stem.buffer.getChannelData(0);
+    const ch1 = stem.buffer.numberOfChannels > 1 ? stem.buffer.getChannelData(1) : ch0;
+    const mono = new Float32Array(stem.buffer.length);
+    for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
+    const resampled =
+      targetSr === srcSr ? mono : resampleFloat32(mono, srcSr, targetSr, targetLen);
+    const b = offline.createBuffer(1, resampled.length, targetSr);
+    b.getChannelData(0).set(resampled);
+
+    const src = offline.createBufferSource();
+    src.buffer = b;
+    const gain = offline.createGain();
+    gain.gain.value = stem.volume;
+    src.connect(gain);
+
+    const spatial = binauralMap[stem.id];
+    if (spatial?.enabled) {
+      const panner = offline.createPanner();
+      panner.panningModel = 'HRTF';
+      panner.distanceModel = 'inverse';
+      panner.refDistance = 1.0;
+      panner.maxDistance = 10.0;
+      panner.rolloffFactor = 1.05;
+      const pos = binauralSphericalToCartesian(spatial);
+      panner.positionX.value = pos.x;
+      panner.positionY.value = pos.y;
+      panner.positionZ.value = pos.z;
+      gain.connect(panner);
+      panner.connect(offline.destination);
+    } else {
+      gain.connect(offline.destination);
+    }
+    src.start(0);
+  }
+  return offline.startRendering();
+}
+
+/**
+ * Encodes any AudioBuffer into a downloadable 16-bit or 24-bit PCM WAV Blob.
+ */
+export function audioBufferToWavBlob(
+  buffer: AudioBuffer,
+  bitDepth: 16 | 24 = 16,
+): Blob {
   const numChannels = Math.min(2, buffer.numberOfChannels);
   const sampleRate = buffer.sampleRate;
   const format = 1; // PCM
-  const bitDepth = 16;
   const numSamples = buffer.length;
-  const blockAlign = numChannels * (bitDepth / 8);
+  const bytesPerSample = bitDepth / 8;
+  const blockAlign = numChannels * bytesPerSample;
   const byteRate = sampleRate * blockAlign;
   const dataSize = numSamples * blockAlign;
   const arrayBuffer = new ArrayBuffer(44 + dataSize);
@@ -683,14 +755,29 @@ export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
   const ch1 = numChannels > 1 ? buffer.getChannelData(1) : ch0;
 
   let offset = 44;
-  for (let i = 0; i < numSamples; i++) {
-    const s0 = Math.max(-1, Math.min(1, ch0[i]));
-    view.setInt16(offset, s0 < 0 ? s0 * 0x8000 : s0 * 0x7fff, true);
-    offset += 2;
-    if (numChannels > 1) {
-      const s1 = Math.max(-1, Math.min(1, ch1[i]));
-      view.setInt16(offset, s1 < 0 ? s1 * 0x8000 : s1 * 0x7fff, true);
+  if (bitDepth === 24) {
+    const writeInt24 = (sample: number) => {
+      const clamped = Math.max(-1, Math.min(1, sample));
+      const val = clamped < 0 ? Math.round(clamped * 0x800000) : Math.round(clamped * 0x7fffff);
+      view.setUint8(offset, val & 0xff);
+      view.setUint8(offset + 1, (val >> 8) & 0xff);
+      view.setUint8(offset + 2, (val >> 16) & 0xff);
+      offset += 3;
+    };
+    for (let i = 0; i < numSamples; i++) {
+      writeInt24(ch0[i]);
+      if (numChannels > 1) writeInt24(ch1[i]);
+    }
+  } else {
+    for (let i = 0; i < numSamples; i++) {
+      const s0 = Math.max(-1, Math.min(1, ch0[i]));
+      view.setInt16(offset, s0 < 0 ? s0 * 0x8000 : s0 * 0x7fff, true);
       offset += 2;
+      if (numChannels > 1) {
+        const s1 = Math.max(-1, Math.min(1, ch1[i]));
+        view.setInt16(offset, s1 < 0 ? s1 * 0x8000 : s1 * 0x7fff, true);
+        offset += 2;
+      }
     }
   }
 

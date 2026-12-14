@@ -1,7 +1,9 @@
 import {
   AudioPoint3D,
+  BinauralPosition,
   CleanupSettings,
   EnvironmentType,
+  GainReductionTelemetry,
   SpeakerCharacter,
   VoiceFingerprint,
 } from '../types';
@@ -13,8 +15,10 @@ import {
   ifft,
 } from './fft';
 import {
+  resampleFloat32,
   runNeuralDenoise,
   runNeuralSpeechSeparation,
+  runNeuralSpeechSeparationRaw,
   runNeuralVad,
 } from './onnxNeuralEngine';
 
@@ -23,13 +27,101 @@ const ANALYSIS_WIN_SIZE = 2048;
 const ANALYSIS_HOP_SEC = 0.01; // 10 ms sub-syllable resolution (480 samples @ 48 kHz)
 const STFT_WIN_SIZE = 2048; // 2048-sample Hann window
 const STFT_FFT_SIZE = 4096; // 4096-pt zero-padded FFT for 11.7 Hz bin resolution
-const STFT_HOP = 512; // 75% overlap
+const STFT_HOP = 480; // 10 ms hop @ 48 kHz (~76.6% overlap)
 const ENVELOPE_BANDS = 32;
 
 function getBandIndex(freq: number, maxFreq = 7600): number {
   if (freq <= 65) return 0;
   const norm = Math.log2(Math.min(maxFreq, freq) / 65) / Math.log2(maxFreq / 65);
   return Math.max(0, Math.min(ENVELOPE_BANDS - 1, Math.floor(norm * ENVELOPE_BANDS)));
+}
+
+const MFCC_FILTERS = 26;
+const MFCC_COEFFS = 13;
+
+function hzToMel(hz: number): number {
+  return 2595 * Math.log10(1 + hz / 700);
+}
+
+function melToHz(mel: number): number {
+  return 700 * (Math.pow(10, mel / 2595) - 1);
+}
+
+const melBankCache = new Map<string, Float32Array[]>();
+
+function getMelFilterbank(sr: number, fftSize: number): Float32Array[] {
+  const key = `${sr}:${fftSize}`;
+  const existing = melBankCache.get(key);
+  if (existing) return existing;
+
+  const half = fftSize >> 1;
+  const lowMel = hzToMel(80);
+  const highMel = hzToMel(Math.min(7600, sr * 0.48));
+  const melPoints = new Float32Array(MFCC_FILTERS + 2);
+  for (let i = 0; i < melPoints.length; i++) {
+    melPoints[i] = lowMel + ((highMel - lowMel) * i) / (MFCC_FILTERS + 1);
+  }
+  const bins = Array.from(melPoints, (m) =>
+    Math.min(half, Math.max(1, Math.floor(((fftSize + 1) * melToHz(m)) / sr))),
+  );
+
+  const filters: Float32Array[] = [];
+  for (let m = 1; m <= MFCC_FILTERS; m++) {
+    const f = new Float32Array(half + 1);
+    const left = bins[m - 1];
+    const center = bins[m];
+    const right = bins[m + 1];
+    for (let k = left; k < center; k++) {
+      f[k] = (k - left) / Math.max(1, center - left);
+    }
+    for (let k = center; k <= right; k++) {
+      f[k] = (right - k) / Math.max(1, right - center);
+    }
+    filters.push(f);
+  }
+  melBankCache.set(key, filters);
+  return filters;
+}
+
+function computeMfcc13FromMagSq(
+  magSq: Float32Array,
+  sr: number,
+  fftSize: number,
+): number[] {
+  const bank = getMelFilterbank(sr, fftSize);
+  const logEnergies = new Float32Array(MFCC_FILTERS);
+  for (let m = 0; m < MFCC_FILTERS; m++) {
+    const f = bank[m];
+    let e = 1e-10;
+    for (let k = 1; k < f.length; k++) {
+      if (f[k] > 0) e += magSq[k] * f[k];
+    }
+    logEnergies[m] = Math.log(e);
+  }
+
+  // Type-II DCT for c0..c12; normalize c1..c12 for timbre comparison independent of overall loudness
+  const mfcc = new Array<number>(MFCC_COEFFS).fill(0);
+  const scale = Math.sqrt(2 / MFCC_FILTERS);
+  for (let n = 0; n < MFCC_COEFFS; n++) {
+    let sum = 0;
+    for (let m = 0; m < MFCC_FILTERS; m++) {
+      sum += logEnergies[m] * Math.cos((Math.PI * n * (m + 0.5)) / MFCC_FILTERS);
+    }
+    mfcc[n] = Number((sum * scale).toFixed(4));
+  }
+  return mfcc;
+}
+
+function mfccDistance(a: number[], b: number[]): number {
+  const len = Math.min(a.length, b.length);
+  if (len <= 1) return 0;
+  // Skip c0 (overall gain) and compare c1..c12 vocal tract shape
+  let sumSq = 0;
+  for (let i = 1; i < len; i++) {
+    const d = (a[i] - b[i]) / (i <= 4 ? 3.2 : 2.2);
+    sumSq += d * d;
+  }
+  return sumSq / Math.max(1, len - 1);
 }
 
 function computeSpectralFeaturesFromFft(
@@ -42,6 +134,7 @@ function computeSpectralFeaturesFromFft(
   formant2: number;
   formantRatio: number;
   envelope32: number[];
+  mfcc: number[];
   magSq: Float32Array;
 } {
   const re = new Float32Array(fftSize);
@@ -103,8 +196,9 @@ function computeSpectralFeaturesFromFft(
 
   const centroid = totalMag > 1e-8 ? weightedFreq / totalMag : 1350;
   const formantRatio = Math.max(0.05, Math.min(1, (f2Freq - f1Freq) / 2200));
+  const mfcc = computeMfcc13FromMagSq(magSq, sr, fftSize);
 
-  return {centroid, formant1: f1Freq, formant2: f2Freq, formantRatio, envelope32, magSq};
+  return {centroid, formant1: f1Freq, formant2: f2Freq, formantRatio, envelope32, mfcc, magSq};
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {
@@ -155,6 +249,7 @@ export function extractVoiceFingerprintFromBuffer(
   let frSum = 0;
   let frames = 0;
   const envAccum = new Array<number>(ENVELOPE_BANDS).fill(0);
+  const mfccAccum = new Array<number>(MFCC_COEFFS).fill(0);
 
   for (let pos = startIdx; pos + winSize <= endIdx; pos += hop) {
     const slice = ch0.subarray(pos, pos + winSize);
@@ -176,6 +271,7 @@ export function extractVoiceFingerprintFromBuffer(
     f2Sum += feat.formant2;
     frSum += feat.formantRatio;
     for (let b = 0; b < ENVELOPE_BANDS; b++) envAccum[b] += feat.envelope32[b];
+    for (let m = 0; m < MFCC_COEFFS; m++) mfccAccum[m] += feat.mfcc[m];
     frames++;
   }
 
@@ -198,6 +294,7 @@ export function extractVoiceFingerprintFromBuffer(
   }
   const envDenom = Math.sqrt(norm) || 1;
   const spectralEnvelope = envAccum.map((v) => Number((v / envDenom).toFixed(4)));
+  const mfcc = mfccAccum.map((v) => Number((v / frames).toFixed(4)));
 
   return {
     f0: Math.round(f0Weight > 0 ? f0WeightedSum / f0Weight : 160),
@@ -206,6 +303,7 @@ export function extractVoiceFingerprintFromBuffer(
     formant1: Math.round(f1Sum / frames),
     formant2: Math.round(f2Sum / frames),
     spectralEnvelope,
+    mfcc,
     sampleDuration: durationSec,
     source,
   };
@@ -213,7 +311,254 @@ export function extractVoiceFingerprintFromBuffer(
 
 interface RawPointInternal extends Omit<AudioPoint3D, 'speakerId'> {
   voicedConf: number;
+  hasYinF0: boolean;
   envelope32: number[];
+  mfcc: number[];
+  magSq: Float32Array;
+  formant1: number;
+  formant2: number;
+}
+
+/**
+ * 450 ms Temporal Median / Majority Voting Filter (+/- 225 ms around each 10 ms frame)
+ * with voiced-nucleus weighting and unvoiced consonant lock so sharp sibilants
+ * ("s", "z", "seis", "siete", "diez") never flicker into another speaker's profile.
+ */
+function smoothSpeakerAssignmentsWithConsonantLock(
+  rawAssign: number[],
+  rawFrames: RawPointInternal[],
+  numClusters: number,
+): number[] {
+  const n = rawAssign.length;
+  if (n === 0 || numClusters <= 1) return [...rawAssign];
+
+  const HALF_WIN_SEC = 0.225; // 450 ms sliding temporal window
+
+  // Pass 1: Voiced-anchored 450 ms weighted voting (anchors unvoiced sibilants to adjacent vowel nuclei)
+  const pass1 = new Array<number>(n);
+  const weightedVotes = new Float64Array(numClusters);
+
+  for (let idx = 0; idx < n; idx++) {
+    weightedVotes.fill(0);
+    const tCenter = rawFrames[idx].time;
+
+    for (let j = idx; j >= 0; j--) {
+      const dt = tCenter - rawFrames[j].time;
+      if (dt > HALF_WIN_SEC) break;
+      const distW = 1 - dt / (HALF_WIN_SEC + 0.025);
+      const voiceW =
+        rawFrames[j].hasYinF0 && rawFrames[j].voicedConf >= 0.48
+          ? 3.2
+          : rawFrames[j].voicedConf >= 0.35
+            ? 1.3
+            : 0.25;
+      weightedVotes[rawAssign[j]] += distW * voiceW;
+    }
+
+    for (let j = idx + 1; j < n; j++) {
+      const dt = rawFrames[j].time - tCenter;
+      if (dt > HALF_WIN_SEC) break;
+      const distW = 1 - dt / (HALF_WIN_SEC + 0.025);
+      const voiceW =
+        rawFrames[j].hasYinF0 && rawFrames[j].voicedConf >= 0.48
+          ? 3.2
+          : rawFrames[j].voicedConf >= 0.35
+            ? 1.3
+            : 0.25;
+      weightedVotes[rawAssign[j]] += distW * voiceW;
+    }
+
+    let bestC = rawAssign[idx];
+    let bestScore = -1;
+    for (let c = 0; c < numClusters; c++) {
+      if (weightedVotes[c] > bestScore) {
+        bestScore = weightedVotes[c];
+        bestC = c;
+      }
+    }
+    pass1[idx] = bestC;
+  }
+
+  // Pass 2: Pure 450 ms Temporal Median / Majority Voting Filter over speaker labels
+  const medianFiltered = new Array<number>(n);
+  const labelCounts = new Int32Array(numClusters);
+
+  for (let idx = 0; idx < n; idx++) {
+    labelCounts.fill(0);
+    const tCenter = rawFrames[idx].time;
+    let totalInWin = 0;
+
+    for (let j = idx; j >= 0; j--) {
+      if (tCenter - rawFrames[j].time > HALF_WIN_SEC) break;
+      labelCounts[pass1[j]]++;
+      totalInWin++;
+    }
+    for (let j = idx + 1; j < n; j++) {
+      if (rawFrames[j].time - tCenter > HALF_WIN_SEC) break;
+      labelCounts[pass1[j]]++;
+      totalInWin++;
+    }
+
+    let modeC = pass1[idx];
+    let modeCount = labelCounts[modeC];
+    for (let c = 0; c < numClusters; c++) {
+      if (labelCounts[c] > modeCount) {
+        modeCount = labelCounts[c];
+        modeC = c;
+      }
+    }
+    medianFiltered[idx] = modeCount >= Math.ceil(totalInWin * 0.5) ? modeC : pass1[idx];
+  }
+
+  // Pass 3: Lock boundary unvoiced sibilants (!hasYinF0) to nearest strongly voiced nucleus within 240 ms
+  const locked = [...medianFiltered];
+  for (let idx = 0; idx < n; idx++) {
+    if (rawFrames[idx].hasYinF0 && rawFrames[idx].voicedConf >= 0.45) continue;
+    const t = rawFrames[idx].time;
+    let nearestDist = 0.24;
+    let nearestSpeaker = locked[idx];
+
+    for (let j = idx - 1; j >= 0; j--) {
+      const dt = t - rawFrames[j].time;
+      if (dt > nearestDist) break;
+      if (rawFrames[j].hasYinF0 && rawFrames[j].voicedConf >= 0.5) {
+        nearestDist = dt;
+        nearestSpeaker = medianFiltered[j];
+        break;
+      }
+    }
+    for (let j = idx + 1; j < n; j++) {
+      const dt = rawFrames[j].time - t;
+      if (dt >= nearestDist) break;
+      if (rawFrames[j].hasYinF0 && rawFrames[j].voicedConf >= 0.5) {
+        nearestDist = dt;
+        nearestSpeaker = medianFiltered[j];
+        break;
+      }
+    }
+    locked[idx] = nearestSpeaker;
+  }
+
+  // Pass 4: Merge any remaining short isolated island (< 260 ms) flanked by the same speaker
+  let i = 0;
+  while (i < n) {
+    const cls = locked[i];
+    let j = i + 1;
+    while (j < n && locked[j] === cls && rawFrames[j].time - rawFrames[j - 1].time < 0.18) {
+      j++;
+    }
+    const runDur = rawFrames[j - 1].time - rawFrames[i].time;
+    if (
+      i > 0 &&
+      j < n &&
+      runDur < 0.26 &&
+      locked[i - 1] === locked[j] &&
+      rawFrames[i].time - rawFrames[i - 1].time < 0.45 &&
+      rawFrames[j].time - rawFrames[j - 1].time < 0.45
+    ) {
+      const target = locked[i - 1];
+      for (let k = i; k < j; k++) locked[k] = target;
+    }
+    i = j;
+  }
+
+  return locked;
+}
+
+/**
+ * Strict acoustic overlap detector using 4096-pt FFT harmonic combs (with octave alias rejection)
+ * instead of cosine similarity, preventing single-speaker turns from falsely triggering overlap mode.
+ */
+function detectHarmonicOverlaps(
+  rawFrames: RawPointInternal[],
+  assignedIds: string[],
+  profiles: Array<{id: string; f0: number}>,
+  sr: number,
+): Array<{secondarySpeakerId: string | null; overlapRatio: number}> {
+  const out = rawFrames.map(() => ({
+    secondarySpeakerId: null as string | null,
+    overlapRatio: 0,
+  }));
+  if (profiles.length < 2 || rawFrames.length === 0) return out;
+
+  const profById = new Map(profiles.map((p) => [p.id, p]));
+  const rawCand: Array<{secId: string | null; ratio: number}> = rawFrames.map((pt, idx) => {
+    const ownId = assignedIds[idx];
+    const ownProf = profById.get(ownId);
+    if (!ownProf || pt.rms < 0.015 || pt.voicedConf < 0.36) {
+      return {secId: null, ratio: 0};
+    }
+
+    let bestOtherId: string | null = null;
+    let bestOtherRatio = 0;
+
+    for (const otherProf of profiles) {
+      if (otherProf.id === ownId) continue;
+      if (Math.abs(ownProf.f0 - otherProf.f0) < 20) continue;
+
+      const combOwn = findBestHarmonicComb(
+        pt.magSq,
+        sr,
+        ANALYSIS_FFT_SIZE,
+        ownProf.f0,
+        [otherProf.f0],
+      );
+      const combOther = findBestHarmonicComb(
+        pt.magSq,
+        sr,
+        ANALYSIS_FFT_SIZE,
+        otherProf.f0,
+        [ownProf.f0],
+      );
+
+      // Octave alias rejection: if higher F0 is ~2x lower F0 without strong independent energy
+      const lowF0 = Math.min(combOwn.bestF0, combOther.bestF0);
+      const highF0 = Math.max(combOwn.bestF0, combOther.bestF0);
+      const isOctaveRelation = Math.abs(highF0 - lowF0 * 2) < lowF0 * 0.22;
+      if (isOctaveRelation) {
+        const binHz = sr / ANALYSIS_FFT_SIZE;
+        const half = pt.magSq.length - 1;
+        const f1Bin = Math.min(half, Math.max(1, Math.round(lowF0 / binHz)));
+        const f3Bin = Math.min(half, Math.max(1, Math.round((lowF0 * 3) / binHz)));
+        const f2Bin = Math.min(half, Math.max(1, Math.round(highF0 / binHz)));
+        const oddE = pt.magSq[f1Bin] + pt.magSq[f3Bin];
+        if (oddE > pt.magSq[f2Bin] * 0.55 && combOwn.bestF0 < combOther.bestF0) {
+          continue;
+        }
+      }
+
+      const sumE = combOwn.harmonicEnergy + combOther.harmonicEnergy + 1e-12;
+      const otherShare = combOther.harmonicEnergy / sumE;
+      const ownShare = combOwn.harmonicEnergy / sumE;
+      const minRequiredShare = isOctaveRelation && combOwn.bestF0 < combOther.bestF0 ? 0.46 : 0.34;
+      if (otherShare >= minRequiredShare && ownShare >= 0.34 && otherShare > bestOtherRatio) {
+        bestOtherRatio = otherShare;
+        bestOtherId = otherProf.id;
+      }
+    }
+
+    return {
+      secId: bestOtherId,
+      ratio: bestOtherId ? Number(Math.min(1, bestOtherRatio * 1.6).toFixed(2)) : 0,
+    };
+  });
+
+  // Require >= 5 frames out of 7 (>= 50 ms) to confirm genuine simultaneous speech
+  for (let i = 0; i < rawFrames.length; i++) {
+    if (!rawCand[i].secId) continue;
+    let hits = 0;
+    for (let k = Math.max(0, i - 3); k <= Math.min(rawFrames.length - 1, i + 3); k++) {
+      if (rawCand[k].secId === rawCand[i].secId) hits++;
+    }
+    if (hits >= 5) {
+      out[i] = {
+        secondarySpeakerId: rawCand[i].secId,
+        overlapRatio: rawCand[i].ratio,
+      };
+    }
+  }
+
+  return out;
 }
 
 export interface NeuralPreAnalysisOptions {
@@ -301,7 +646,12 @@ export function extractAudioPoints3D(
       formantRatio: feat.formantRatio,
       pan,
       voicedConf: yin.confidence,
+      hasYinF0: yin.f0 >= 70 && yin.f0 <= 360 && yin.confidence >= 0.45,
       envelope32: feat.envelope32,
+      mfcc: feat.mfcc,
+      magSq: feat.magSq,
+      formant1: feat.formant1,
+      formant2: feat.formant2,
       secondarySpeakerId: null,
       overlapRatio: 0,
       erased: false,
@@ -314,27 +664,35 @@ export function extractAudioPoints3D(
   let assignedIds: string[];
 
   if (calibratedSpeakers.length > 0) {
-    assignedIds = rawPoints.map((pt) => {
-      let bestId = calibratedSpeakers[0].id;
+    const rawAssignCal = rawPoints.map((pt) => {
+      let bestIdx = 0;
       let bestDist = Infinity;
-      for (const sp of calibratedSpeakers) {
-        const vp = sp.voicePrint!;
-        const df0 = (pt.f0 - vp.f0) / 48;
+      for (let sIdx = 0; sIdx < calibratedSpeakers.length; sIdx++) {
+        const vp = calibratedSpeakers[sIdx].voicePrint!;
+        const df0 = pt.hasYinF0 ? (pt.f0 - vp.f0) / 42 : 0;
         const dc = (pt.centroid - vp.centroid) / 850;
         const dfr = (pt.formantRatio - vp.formantRatio) / 0.22;
+        const dMfcc = vp.mfcc ? mfccDistance(pt.mfcc, vp.mfcc) : 0.4;
         const envSim = vp.spectralEnvelope
           ? 1 - cosineSimilarity(pt.envelope32, vp.spectralEnvelope)
           : 0.25;
-        const dist = df0 * df0 * 1.4 + dc * dc * 0.7 + dfr * dfr * 0.6 + envSim * 2.2;
+        const dist =
+          df0 * df0 * 1.65 + dMfcc * 1.65 + dc * dc * 0.55 + dfr * dfr * 0.5 + envSim * 1.8;
         if (dist < bestDist) {
           bestDist = dist;
-          bestId = sp.id;
+          bestIdx = sIdx;
         }
       }
-      return bestId;
+      return bestIdx;
     });
+    const smoothedCal = smoothSpeakerAssignmentsWithConsonantLock(
+      rawAssignCal,
+      rawPoints,
+      calibratedSpeakers.length,
+    );
+    assignedIds = smoothedCal.map((idx) => calibratedSpeakers[idx].id);
   } else {
-    // Auto-diarization using voiced frames + penalized silhouette model selection
+    // Auto-diarization using voiced frames + F0 + MFCC penalized silhouette selection
     const voicedIndices = rawPoints
       .map((p, idx) => ({p, idx}))
       .filter(({p}) => p.voicedConf >= 0.52);
@@ -343,7 +701,7 @@ export function extractAudioPoints3D(
         ? voicedIndices.map((v) => v.idx)
         : rawPoints.map((_, idx) => idx);
 
-    const maxK = Math.min(speakers.length, 4, trainIndices.length);
+    const maxK = Math.min(speakers.length, 6, trainIndices.length);
 
     const runKMeans = (k: number) => {
       const sortedTrain = [...trainIndices].sort(
@@ -356,6 +714,7 @@ export function extractAudioPoints3D(
           centroid: p.centroid,
           pan: p.pan,
           env: [...p.envelope32],
+          mfcc: [...p.mfcc],
         };
       });
 
@@ -364,11 +723,12 @@ export function extractAudioPoints3D(
         const df0 = (p.f0 - c.f0) / 42;
         const dc = (p.centroid - c.centroid) / 850;
         const dp = (p.pan - c.pan) / 0.65;
+        const dMfcc = mfccDistance(p.mfcc, c.mfcc);
         const denv = 1 - cosineSimilarity(p.envelope32, c.env);
-        return df0 * df0 * 1.6 + dc * dc * 0.6 + dp * dp * 0.7 + denv * 1.8;
+        return df0 * df0 * 1.55 + dMfcc * 1.7 + dc * dc * 0.5 + dp * dp * 0.65 + denv * 1.4;
       };
 
-      for (let iter = 0; iter < 10; iter++) {
+      for (let iter = 0; iter < 12; iter++) {
         for (const i of trainIndices) {
           let bestC = 0;
           let minD = Infinity;
@@ -387,6 +747,7 @@ export function extractAudioPoints3D(
           centroid: 0,
           pan: 0,
           env: new Array<number>(ENVELOPE_BANDS).fill(0),
+          mfcc: new Array<number>(MFCC_COEFFS).fill(0),
           n: 0,
         }));
         for (const i of trainIndices) {
@@ -396,6 +757,7 @@ export function extractAudioPoints3D(
           sums[a].centroid += p.centroid;
           sums[a].pan += p.pan;
           for (let b = 0; b < ENVELOPE_BANDS; b++) sums[a].env[b] += p.envelope32[b];
+          for (let m = 0; m < MFCC_COEFFS; m++) sums[a].mfcc[m] += p.mfcc[m];
           sums[a].n++;
         }
         for (let c = 0; c < k; c++) {
@@ -405,6 +767,7 @@ export function extractAudioPoints3D(
               centroid: sums[c].centroid / sums[c].n,
               pan: sums[c].pan / sums[c].n,
               env: sums[c].env.map((v) => v / sums[c].n),
+              mfcc: sums[c].mfcc.map((v) => v / sums[c].n),
             };
           }
         }
@@ -470,25 +833,15 @@ export function extractAudioPoints3D(
       return bestC;
     });
 
-    // Temporal mode smoothing on 50ms window (+/-2 points) to avoid mid-word consonant jitter
-    const smoothedAssign = rawAssign.map((val, idx) => {
-      const counts = new Array<number>(bestModel.k).fill(0);
-      for (let j = Math.max(0, idx - 2); j <= Math.min(rawAssign.length - 1, idx + 2); j++) {
-        counts[rawAssign[j]] += rawPoints[j].voicedConf > 0.5 ? 2 : 1;
-      }
-      let bestC = val;
-      let bestCount = -1;
-      for (let c = 0; c < bestModel.k; c++) {
-        if (counts[c] > bestCount) {
-          bestCount = counts[c];
-          bestC = c;
-        }
-      }
-      return bestC;
-    });
+    // Temporal turn-level smoothing to lock unvoiced consonants to active speaker
+    const smoothedAssign = smoothSpeakerAssignmentsWithConsonantLock(
+      rawAssign,
+      rawPoints,
+      bestModel.k,
+    );
 
     for (let i = 0; i < smoothedAssign.length; i++) {
-      if (rawPoints[i].voicedConf >= 0.45 && firstAppearance[smoothedAssign[i]] === Infinity) {
+      if (rawPoints[i].hasYinF0 && firstAppearance[smoothedAssign[i]] === Infinity) {
         firstAppearance[smoothedAssign[i]] = i;
       }
     }
@@ -501,76 +854,49 @@ export function extractAudioPoints3D(
     assignedIds = smoothedAssign.map((c) => speakers[(remap.get(c) ?? c) % speakers.length].id);
   }
 
-  // Compute speaker mean F0 & envelope for overlap detection
-  const spStats = new Map<
-    string,
-    {f0Sum: number; count: number; env: number[]}
-  >();
+  // Compute speaker mean F0 for strict harmonic-comb overlap detection
+  const spStats = new Map<string, {f0Sum: number; weight: number}>();
   for (let i = 0; i < rawPoints.length; i++) {
     const sid = assignedIds[i];
     const p = rawPoints[i];
-    if (p.voicedConf < 0.45) continue;
+    if (!p.hasYinF0) continue;
     let st = spStats.get(sid);
     if (!st) {
-      st = {f0Sum: 0, count: 0, env: new Array<number>(ENVELOPE_BANDS).fill(0)};
+      st = {f0Sum: 0, weight: 0};
       spStats.set(sid, st);
     }
-    st.f0Sum += p.f0;
-    st.count++;
-    for (let b = 0; b < ENVELOPE_BANDS; b++) st.env[b] += p.envelope32[b];
+    const w = p.rms * p.voicedConf;
+    st.f0Sum += p.f0 * w;
+    st.weight += w;
   }
 
-  const profiles = Array.from(spStats.entries()).map(([id, st]) => ({
-    id,
-    f0: st.count > 0 ? st.f0Sum / st.count : 160,
-    env: st.env.map((v) => v / Math.max(1, st.count)),
+  const profiles = speakers
+    .map((sp) => {
+      const st = spStats.get(sp.id);
+      const f0 = sp.voicePrint?.f0 || (st && st.weight > 0 ? st.f0Sum / st.weight : 0);
+      return f0 > 0 ? {id: sp.id, f0} : null;
+    })
+    .filter((p): p is {id: string; f0: number} => p !== null);
+
+  const overlaps = detectHarmonicOverlaps(rawPoints, assignedIds, profiles, sr);
+
+  return rawPoints.map((pt, idx) => ({
+    id: pt.id,
+    time: pt.time,
+    duration: pt.duration,
+    x: pt.x,
+    y: pt.y,
+    z: pt.z,
+    rms: pt.rms,
+    f0: pt.f0,
+    centroid: pt.centroid,
+    formantRatio: pt.formantRatio,
+    pan: pt.pan,
+    speakerId: assignedIds[idx],
+    secondarySpeakerId: overlaps[idx].secondarySpeakerId,
+    overlapRatio: overlaps[idx].overlapRatio,
+    erased: false,
   }));
-
-  return rawPoints.map((pt, idx) => {
-    const speakerId = assignedIds[idx];
-    let secondarySpeakerId: string | null = null;
-    let overlapRatio = 0;
-
-    if (profiles.length > 1 && pt.voicedConf > 0.3) {
-      const ownProf = profiles.find((pr) => pr.id === speakerId);
-      let bestOtherId: string | null = null;
-      let bestOtherSim = 0;
-      for (const pr of profiles) {
-        if (pr.id === speakerId) continue;
-        const sim = cosineSimilarity(pt.envelope32, pr.env);
-        if (sim > bestOtherSim) {
-          bestOtherSim = sim;
-          bestOtherId = pr.id;
-        }
-      }
-      if (ownProf && bestOtherId) {
-        const ownSim = cosineSimilarity(pt.envelope32, ownProf.env);
-        // If frame's spectral shape sits midway between two speakers' templates, flag potential overlap
-        if (bestOtherSim > 0.72 && ownSim > 0.65 && bestOtherSim / (ownSim + 1e-6) > 0.86) {
-          secondarySpeakerId = bestOtherId;
-          overlapRatio = Number(Math.min(1, bestOtherSim / (ownSim + 1e-6)).toFixed(2));
-        }
-      }
-    }
-
-    return {
-      id: pt.id,
-      time: pt.time,
-      duration: pt.duration,
-      x: pt.x,
-      y: pt.y,
-      z: pt.z,
-      rms: pt.rms,
-      f0: pt.f0,
-      centroid: pt.centroid,
-      formantRatio: pt.formantRatio,
-      pan: pt.pan,
-      speakerId,
-      secondarySpeakerId,
-      overlapRatio,
-      erased: false,
-    };
-  });
 }
 
 /**
@@ -598,6 +924,486 @@ export async function extractAudioPoints3DWithNeural(
     denoisedMono: denoiseRes.usedNeural ? denoiseRes.cleaned : undefined,
     vadProbabilities10ms: vadRes?.usedNeural ? vadRes.probabilities10ms : undefined,
   });
+}
+
+export interface AutoImportAnalysisResult {
+  speakers: SpeakerCharacter[];
+  points: AudioPoint3D[];
+  cachedNeuralStreams: Map<string, Float32Array> | null;
+  usedVadOnnx: boolean;
+  usedSpeechSepOnnx: boolean;
+  usedDenoiseOnnx: boolean;
+}
+
+/**
+ * 100% Automatic Import Pipeline:
+ * 1. Neural Denoise (denoise.onnx) + Silero Voice Activity Detection (vad.onnx)
+ * 2. Overlapping Speech Separation (speech_sep.onnx — MossFormer2 SS 16K)
+ * 3. Automatic F0 + MFCC speaker discovery & clustering -> generates Personaje 1, Personaje 2, ...
+ *    already calibrated with voicePrint & ready for 1-click Solo / Isolate / WAV export.
+ */
+export async function autoAnalyzeImportedAudio(
+  buffer: AudioBuffer,
+  palette: string[],
+  onStage?: (stageLabel: string) => void,
+): Promise<AutoImportAnalysisResult> {
+  const sr = buffer.sampleRate;
+  const len = buffer.length;
+  const chL = buffer.getChannelData(0);
+  const chR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : chL;
+  const mono = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    mono[i] = 0.5 * (chL[i] + chR[i]);
+  }
+
+  onStage?.('Detectando voz con vad.onnx...');
+  const denoiseRes = await runNeuralDenoise(mono, sr);
+  const analysisMono = denoiseRes.usedNeural ? denoiseRes.cleaned : mono;
+  const vadRes = await runNeuralVad(analysisMono, sr);
+
+  onStage?.('Separando voces superpuestas con speech_sep.onnx...');
+  const speechSepRaw = await runNeuralSpeechSeparationRaw(analysisMono, sr);
+
+  onStage?.('Agrupando hablantes automáticamente por huella vocal (F0 + MFCC)...');
+
+  // Extract raw 10ms speech frames with F0 + MFCC across VAD-active windows
+  const vadProbs = vadRes?.usedNeural ? vadRes.probabilities10ms : undefined;
+  const minHop = Math.max(128, Math.round(sr * ANALYSIS_HOP_SEC));
+  const maxPointsCap = 18000;
+  const hopSamples = Math.max(minHop, Math.floor(len / maxPointsCap));
+  const winSamples = Math.min(ANALYSIS_WIN_SIZE, Math.max(512, len));
+  const winBuf = new Float32Array(winSamples);
+
+  const rawFrames: RawPointInternal[] = [];
+  for (let idx = 0, id = 0; idx + winSamples <= len; idx += hopSamples, id++) {
+    let sumSq = 0;
+    let sumL = 0;
+    let sumR = 0;
+    for (let i = 0; i < winSamples; i++) {
+      const l = chL[idx + i];
+      const r = chR[idx + i];
+      const m = analysisMono[idx + i];
+      winBuf[i] = m;
+      sumSq += m * m;
+      sumL += l * l;
+      sumR += r * r;
+    }
+    const rms = Math.sqrt(sumSq / winSamples);
+    const time = idx / sr;
+
+    if (vadProbs && vadProbs.length > 0) {
+      const vIdx = Math.min(vadProbs.length - 1, Math.max(0, Math.round(time / 0.01)));
+      if (vadProbs[vIdx] < 0.14 && rms < 0.022) continue;
+      if (rms < 0.0025) continue;
+    } else if (rms < 0.008) {
+      continue;
+    }
+
+    const yin = estimatePitchYin(winBuf, sr);
+    const feat = computeSpectralFeaturesFromFft(winBuf, sr, ANALYSIS_FFT_SIZE);
+    const f0 =
+      yin.f0 >= 70 && yin.f0 <= 360
+        ? yin.f0
+        : Math.max(85, Math.min(310, 95 + (feat.centroid / 3600) * 165));
+    const pan = (sumR - sumL) / (sumL + sumR + 1e-8);
+    const angle = (time / Math.max(1, buffer.duration)) * Math.PI * 2;
+    const x = pan * 3.4 + Math.cos(angle) * (1.2 + feat.formantRatio * 1.4);
+    const y = ((Math.min(340, Math.max(80, f0)) - 190) / 130) * 2.4;
+    const z = Math.sin(angle) * (1.5 + rms * 4.5) + (feat.formantRatio - 0.5) * 1.8;
+
+    rawFrames.push({
+      id,
+      time,
+      duration: hopSamples / sr,
+      x,
+      y,
+      z,
+      rms,
+      f0,
+      centroid: feat.centroid,
+      formantRatio: feat.formantRatio,
+      pan,
+      voicedConf: yin.confidence,
+      hasYinF0: yin.f0 >= 70 && yin.f0 <= 360 && yin.confidence >= 0.45,
+      envelope32: feat.envelope32,
+      mfcc: feat.mfcc,
+      magSq: feat.magSq,
+      formant1: feat.formant1,
+      formant2: feat.formant2,
+      secondarySpeakerId: null,
+      overlapRatio: 0,
+      erased: false,
+    });
+  }
+
+  // Fallback if recording is pure quiet ambient
+  const baseId = Date.now();
+  const azimuthPresets = [-28, 28, 0, -55, 55, -90];
+
+  if (rawFrames.length === 0) {
+    const fallbackSpeaker: SpeakerCharacter = {
+      id: `spk-${baseId}-1`,
+      name: 'Personaje 1',
+      color: palette[0] || '#c8a642',
+      muted: false,
+      solo: false,
+      gain: 1.0,
+      vocalSelectivity: 68,
+      otherTurnAttenuationDb: -60,
+      releaseMs: 20,
+      studioPresence: 0,
+      binaural: {enabled: false, azimuthDeg: 0, elevationDeg: 0, distanceM: 1.5},
+      voicePrint: null,
+    };
+    return {
+      speakers: [fallbackSpeaker],
+      points: [],
+      cachedNeuralStreams: null,
+      usedVadOnnx: Boolean(vadRes?.usedNeural),
+      usedSpeechSepOnnx: Boolean(speechSepRaw?.usedNeural),
+      usedDenoiseOnnx: denoiseRes.usedNeural,
+    };
+  }
+
+  // Discover optimal number of speakers k in [1..6] using strongly voiced F0 + MFCC + Pan clustering
+  const voicedIdx = rawFrames
+    .map((p, idx) => ({p, idx}))
+    .filter(({p}) => p.hasYinF0 && p.voicedConf >= 0.5);
+  const trainIdx =
+    voicedIdx.length >= Math.min(18, rawFrames.length)
+      ? voicedIdx.map((v) => v.idx)
+      : rawFrames.map((_, idx) => idx);
+
+  // If speech_sep.onnx yielded 2 genuinely distinct streams, guarantee k >= 2
+  let minK = 1;
+  if (speechSepRaw?.usedNeural) {
+    let eA = 0;
+    let eB = 0;
+    let dot = 0;
+    const step = Math.max(1, Math.floor(len / 8000));
+    for (let i = 0; i < len; i += step) {
+      const a = speechSepRaw.streamA[i];
+      const b = speechSepRaw.streamB[i];
+      eA += a * a;
+      eB += b * b;
+      dot += a * b;
+    }
+    const corr = Math.abs(dot) / (Math.sqrt(eA * eB) + 1e-8);
+    if (eA > 1e-4 && eB > 1e-4 && corr < 0.85) {
+      minK = 2;
+    }
+  }
+
+  const maxK = Math.min(6, Math.max(minK, Math.floor(trainIdx.length / 12)));
+
+  const fitKMeans = (k: number) => {
+    const sorted = [...trainIdx].sort((a, b) => rawFrames[a].f0 - rawFrames[b].f0);
+    const centroids = Array.from({length: k}, (_, i) => {
+      const p = rawFrames[sorted[Math.floor(((i + 0.5) / k) * sorted.length)]];
+      return {
+        f0: p.f0,
+        centroid: p.centroid,
+        pan: p.pan,
+        env: [...p.envelope32],
+        mfcc: [...p.mfcc],
+      };
+    });
+
+    const assign = new Array<number>(rawFrames.length).fill(0);
+    const distFn = (p: RawPointInternal, c: (typeof centroids)[number]) => {
+      const df0 = (p.f0 - c.f0) / 36;
+      const dc = (p.centroid - c.centroid) / 850;
+      const dp = (p.pan - c.pan) / 0.65;
+      const dMfcc = mfccDistance(p.mfcc, c.mfcc);
+      const denv = 1 - cosineSimilarity(p.envelope32, c.env);
+      return df0 * df0 * 2.2 + dMfcc * 1.55 + dc * dc * 0.45 + dp * dp * 0.65 + denv * 1.25;
+    };
+
+    for (let iter = 0; iter < 12; iter++) {
+      for (const i of trainIdx) {
+        let bestC = 0;
+        let minD = Infinity;
+        for (let c = 0; c < k; c++) {
+          const d = distFn(rawFrames[i], centroids[c]);
+          if (d < minD) {
+            minD = d;
+            bestC = c;
+          }
+        }
+        assign[i] = bestC;
+      }
+
+      const sums = Array.from({length: k}, () => ({
+        f0: 0,
+        centroid: 0,
+        pan: 0,
+        env: new Array<number>(ENVELOPE_BANDS).fill(0),
+        mfcc: new Array<number>(MFCC_COEFFS).fill(0),
+        n: 0,
+      }));
+      for (const i of trainIdx) {
+        const a = assign[i];
+        const p = rawFrames[i];
+        sums[a].f0 += p.f0;
+        sums[a].centroid += p.centroid;
+        sums[a].pan += p.pan;
+        for (let b = 0; b < ENVELOPE_BANDS; b++) sums[a].env[b] += p.envelope32[b];
+        for (let m = 0; m < MFCC_COEFFS; m++) sums[a].mfcc[m] += p.mfcc[m];
+        sums[a].n++;
+      }
+      for (let c = 0; c < k; c++) {
+        if (sums[c].n > 0) {
+          centroids[c] = {
+            f0: sums[c].f0 / sums[c].n,
+            centroid: sums[c].centroid / sums[c].n,
+            pan: sums[c].pan / sums[c].n,
+            env: sums[c].env.map((v) => v / sums[c].n),
+            mfcc: sums[c].mfcc.map((v) => v / sums[c].n),
+          };
+        }
+      }
+    }
+
+    // Check minimum vocal distance (F0 + MFCC + Pan) so 1 voice is never split into duplicates
+    let minInterSpeakerDist = Infinity;
+    const clusterCounts = new Array<number>(k).fill(0);
+    for (const i of trainIdx) clusterCounts[assign[i]]++;
+
+    for (let a = 0; a < k; a++) {
+      for (let b = a + 1; b < k; b++) {
+        const fDiff = Math.abs(centroids[a].f0 - centroids[b].f0);
+        const mDiff = mfccDistance(centroids[a].mfcc, centroids[b].mfcc);
+        const pDiff = Math.abs(centroids[a].pan - centroids[b].pan);
+        const eff = fDiff + mDiff * 18 + pDiff * 40;
+        if (eff < minInterSpeakerDist) minInterSpeakerDist = eff;
+      }
+    }
+    const minClusterShare = Math.min(...clusterCounts) / Math.max(1, trainIdx.length);
+
+    let silSum = 0;
+    const step = Math.max(1, Math.floor(trainIdx.length / 240));
+    let silCount = 0;
+    for (let idx = 0; idx < trainIdx.length; idx += step) {
+      const i = trainIdx[idx];
+      const cOwn = assign[i];
+      const aDist = distFn(rawFrames[i], centroids[cOwn]);
+      let bDist = Infinity;
+      for (let c = 0; c < k; c++) {
+        if (c !== cOwn) {
+          const d = distFn(rawFrames[i], centroids[c]);
+          if (d < bDist) bDist = d;
+        }
+      }
+      const s = bDist < Infinity ? (bDist - aDist) / Math.max(aDist, bDist, 1e-6) : 0;
+      silSum += s;
+      silCount++;
+    }
+
+    const avgSil = silCount > 0 ? silSum / silCount : 0;
+    const penalty =
+      k > minK && (minInterSpeakerDist < 26 || minClusterShare < 0.04) ? -0.55 : 0;
+    return {k, centroids, score: avgSil + penalty, distFn};
+  };
+
+  let bestModel = fitKMeans(minK);
+  if (minK === 1) bestModel.score = 0.1;
+  for (let k = minK + 1; k <= maxK; k++) {
+    const candidate = fitKMeans(k);
+    if (candidate.score > bestModel.score) {
+      bestModel = candidate;
+    }
+  }
+
+  // Assign every 10ms frame (ignoring centroid-derived F0 on unvoiced consonants) + turn-level consonant lock
+  const rawAssign = rawFrames.map((pt) => {
+    let bestC = 0;
+    let minD = Infinity;
+    for (let c = 0; c < bestModel.k; c++) {
+      const cent = bestModel.centroids[c];
+      const df0 = pt.hasYinF0 ? (pt.f0 - cent.f0) / 42 : 0;
+      const dc = (pt.centroid - cent.centroid) / 850;
+      const dp = (pt.pan - cent.pan) / 0.65;
+      const dMfcc = mfccDistance(pt.mfcc, cent.mfcc);
+      const denv = 1 - cosineSimilarity(pt.envelope32, cent.env);
+      const d = df0 * df0 * 1.6 + dMfcc * 1.75 + dc * dc * 0.45 + dp * dp * 0.65 + denv * 1.35;
+      if (d < minD) {
+        minD = d;
+        bestC = c;
+      }
+    }
+    return bestC;
+  });
+
+  const smoothedAssign = smoothSpeakerAssignmentsWithConsonantLock(
+    rawAssign,
+    rawFrames,
+    bestModel.k,
+  );
+
+  // Order clusters chronologically by first speech appearance -> Personaje 1, Personaje 2, ...
+  const firstAppearance = new Array<number>(bestModel.k).fill(Infinity);
+  for (let i = 0; i < smoothedAssign.length; i++) {
+    if (rawFrames[i].hasYinF0 && firstAppearance[smoothedAssign[i]] === Infinity) {
+      firstAppearance[smoothedAssign[i]] = i;
+    }
+  }
+  const activeClusters = Array.from({length: bestModel.k}, (_, c) => c)
+    .filter((c) => smoothedAssign.some((a) => a === c))
+    .sort((a, b) => firstAppearance[a] - firstAppearance[b]);
+
+  const clusterToRank = new Map<number, number>();
+  activeClusters.forEach((orig, rank) => clusterToRank.set(orig, rank));
+
+  // Build auto-calibrated SpeakerCharacter[] with F0 + MFCC VoiceFingerprint (default -60 dB turn muting)
+  const autoSpeakers: SpeakerCharacter[] = activeClusters.map((origCluster, rank) => {
+    let f0Sum = 0;
+    let f0W = 0;
+    let cSum = 0;
+    let f1Sum = 0;
+    let f2Sum = 0;
+    let frSum = 0;
+    let count = 0;
+    const envSum = new Array<number>(ENVELOPE_BANDS).fill(0);
+    const mfccSum = new Array<number>(MFCC_COEFFS).fill(0);
+
+    for (let i = 0; i < rawFrames.length; i++) {
+      if (smoothedAssign[i] !== origCluster) continue;
+      const p = rawFrames[i];
+      if (p.hasYinF0) {
+        const w = p.rms * p.voicedConf;
+        f0Sum += p.f0 * w;
+        f0W += w;
+      }
+      cSum += p.centroid;
+      f1Sum += p.formant1;
+      f2Sum += p.formant2;
+      frSum += p.formantRatio;
+      for (let b = 0; b < ENVELOPE_BANDS; b++) envSum[b] += p.envelope32[b];
+      for (let m = 0; m < MFCC_COEFFS; m++) mfccSum[m] += p.mfcc[m];
+      count++;
+    }
+
+    let envNorm = 0;
+    for (let b = 0; b < ENVELOPE_BANDS; b++) {
+      envSum[b] /= Math.max(1, count);
+      envNorm += envSum[b] * envSum[b];
+    }
+    const envDenom = Math.sqrt(envNorm) || 1;
+
+    const voicePrint: VoiceFingerprint = {
+      f0: Math.round(f0W > 0 ? f0Sum / f0W : 160),
+      centroid: Math.round(cSum / Math.max(1, count)),
+      formantRatio: Number((frSum / Math.max(1, count)).toFixed(3)),
+      formant1: Math.round(f1Sum / Math.max(1, count)),
+      formant2: Math.round(f2Sum / Math.max(1, count)),
+      spectralEnvelope: envSum.map((v) => Number((v / envDenom).toFixed(4))),
+      mfcc: mfccSum.map((v) => Number((v / Math.max(1, count)).toFixed(4))),
+      sampleDuration: Number((count * 0.01).toFixed(1)),
+      source: 'auto',
+    };
+
+    return {
+      id: `spk-${baseId}-${rank + 1}`,
+      name: `Personaje ${rank + 1}`,
+      color: palette[rank % palette.length] || '#c8a642',
+      muted: false,
+      solo: false,
+      gain: 1.0,
+      vocalSelectivity: 68,
+      otherTurnAttenuationDb: -60,
+      releaseMs: 20,
+      studioPresence: 0,
+      binaural: {
+        enabled: false,
+        azimuthDeg: azimuthPresets[rank % azimuthPresets.length],
+        elevationDeg: 0,
+        distanceM: 1.5,
+      },
+      voicePrint,
+    };
+  });
+
+  // Assign points + detect genuine simultaneous harmonic overlaps across discovered speakers
+  const speakerIds = smoothedAssign.map((c) => {
+    const rank = clusterToRank.get(c) ?? 0;
+    return autoSpeakers[rank]?.id || autoSpeakers[0].id;
+  });
+
+  const spProfiles = autoSpeakers.map((sp) => ({
+    id: sp.id,
+    f0: sp.voicePrint?.f0 || 160,
+  }));
+  const overlaps = detectHarmonicOverlaps(rawFrames, speakerIds, spProfiles, sr);
+
+  const points: AudioPoint3D[] = rawFrames.map((pt, idx) => ({
+    id: pt.id,
+    time: pt.time,
+    duration: pt.duration,
+    x: pt.x,
+    y: pt.y,
+    z: pt.z,
+    rms: pt.rms,
+    f0: pt.f0,
+    centroid: pt.centroid,
+    formantRatio: pt.formantRatio,
+    pan: pt.pan,
+    speakerId: speakerIds[idx],
+    secondarySpeakerId: overlaps[idx].secondarySpeakerId,
+    overlapRatio: overlaps[idx].overlapRatio,
+    erased: false,
+  }));
+
+  // Align speech_sep.onnx separated streams (if available) to Personaje 1 & Personaje 2
+  let cachedNeuralStreams: Map<string, Float32Array> | null = null;
+  if (speechSepRaw?.usedNeural && autoSpeakers.length >= 1) {
+    const {streamA, streamB} = speechSepRaw;
+    const map = new Map<string, Float32Array>();
+    if (autoSpeakers.length >= 2) {
+      const s0 = autoSpeakers[0];
+      const s1 = autoSpeakers[1];
+      let s0A = 0;
+      let s0B = 0;
+      let s1A = 0;
+      let s1B = 0;
+      const stepSamples = Math.max(1, Math.round(sr * 0.01));
+      for (const pt of points) {
+        const start = Math.min(len - 1, Math.max(0, Math.round(pt.time * sr)));
+        const end = Math.min(len, start + stepSamples);
+        let eA = 0;
+        let eB = 0;
+        for (let i = start; i < end; i++) {
+          eA += streamA[i] * streamA[i];
+          eB += streamB[i] * streamB[i];
+        }
+        if (pt.speakerId === s0.id) {
+          s0A += eA;
+          s0B += eB;
+        } else if (pt.speakerId === s1.id) {
+          s1A += eA;
+          s1B += eB;
+        }
+      }
+      if (s0B + s1A > s0A + s1B) {
+        map.set(s0.id, streamB);
+        map.set(s1.id, streamA);
+      } else {
+        map.set(s0.id, streamA);
+        map.set(s1.id, streamB);
+      }
+    } else {
+      map.set(autoSpeakers[0].id, streamA);
+    }
+    cachedNeuralStreams = map;
+  }
+
+  return {
+    speakers: autoSpeakers,
+    points,
+    cachedNeuralStreams,
+    usedVadOnnx: Boolean(vadRes?.usedNeural),
+    usedSpeechSepOnnx: Boolean(speechSepRaw?.usedNeural),
+    usedDenoiseOnnx: denoiseRes.usedNeural,
+  };
 }
 
 interface SpeakerSpectralProfile {
@@ -650,7 +1456,7 @@ function buildSpeakerSpectralProfiles(
     const centerTime = (pos + STFT_WIN_SIZE * 0.5) / sr;
     const tBin = Math.min(totalBins - 1, Math.max(0, Math.round(centerTime / ptBinSec)));
     const pt = pointByBin[tBin];
-    if (!pt || pt.erased || (pt.overlapRatio && pt.overlapRatio > 0.92)) continue;
+    if (!pt || pt.erased || pt.secondarySpeakerId) continue;
 
     const acc = accums.get(pt.speakerId);
     if (!acc) continue;
@@ -712,14 +1518,140 @@ function buildSpeakerSpectralProfiles(
 }
 
 function dbToLinearAttenuation(db: number): number {
-  if (db <= -60) return 0; // Silencio total
+  if (db <= -60) return 0.0; // Silencio digital absoluto (0.0) en turnos ajenos
   return Math.pow(10, db / 20);
 }
 
 /**
- * Applies real STFT Wiener spectral separation (2048 samples, Hann, 75% overlap)
- * + turn gain masking (-12 to -60 dB / silence) with 25ms attack crossfade and
- * configurable release (10-200 ms).
+ * Builds an exact sample-level PCM gain envelope (Float32Array) for target speakers:
+ * - `speakerGain` (default 1.0) in the selected speaker's turns and confirmed overlaps
+ * - `otherGain` (default 0.0 = absolute digital silence) in ALL windows belonging to other speakers or silence
+ * - Smooth 20 ms raised-cosine Hann crossfade at every turn transition (zero clicks)
+ */
+export function buildTurnPcmGainEnvelope(
+  len: number,
+  sr: number,
+  durationSec: number,
+  points: AudioPoint3D[],
+  activeSpeakerIds: Set<string>,
+  otherGain = 0.0,
+  speakerGain = 1.0,
+  crossfadeMs = 20,
+): {
+  pcmGain: Float32Array;
+  isOverlapPerBin: Uint8Array;
+  pointByBin: Array<AudioPoint3D | null>;
+  ptGridLen: number;
+} {
+  const ptBinSec = 0.01;
+  const ptGridLen = Math.ceil(Math.max(durationSec, len / sr) / ptBinSec) + 2;
+  const pointByBin = new Array<AudioPoint3D | null>(ptGridLen).fill(null);
+
+  for (const pt of points) {
+    const b = Math.min(ptGridLen - 1, Math.max(0, Math.round(pt.time / ptBinSec)));
+    pointByBin[b] = pt;
+  }
+
+  // Classify every 10ms bin: 0 = muted (other speaker / pause), 1 = pure own turn, 2 = genuine overlap
+  const binState = new Uint8Array(ptGridLen);
+  const isOverlapPerBin = new Uint8Array(ptGridLen);
+
+  for (let b = 0; b < ptGridLen; b++) {
+    const pt = pointByBin[b];
+    if (!pt || pt.erased) {
+      binState[b] = 0;
+      continue;
+    }
+    if (activeSpeakerIds.has(pt.speakerId)) {
+      binState[b] = pt.secondarySpeakerId && !activeSpeakerIds.has(pt.secondarySpeakerId) ? 2 : 1;
+      if (binState[b] === 2) isOverlapPerBin[b] = 1;
+    } else if (pt.secondarySpeakerId && activeSpeakerIds.has(pt.secondarySpeakerId)) {
+      binState[b] = 2;
+      isOverlapPerBin[b] = 1;
+    } else {
+      binState[b] = 0;
+    }
+  }
+
+  // Bridge brief intra-word unvoiced pauses (<= 160 ms) ONLY when flanked on BOTH sides by the active speaker
+  // and NEVER crossing an explicit other-speaker frame.
+  let b = 0;
+  while (b < ptGridLen) {
+    if (binState[b] === 0 && !pointByBin[b]) {
+      let end = b;
+      while (end < ptGridLen && binState[end] === 0 && !pointByBin[end]) {
+        end++;
+      }
+      const gapBins = end - b;
+      const leftActive = b > 0 && binState[b - 1] > 0;
+      const rightActive = end < ptGridLen && binState[end] > 0;
+      if (leftActive && rightActive && gapBins <= 16) {
+        for (let k = b; k < end; k++) binState[k] = 1;
+      }
+      b = end;
+    } else {
+      b++;
+    }
+  }
+
+  // Convert active bin runs into sample intervals and paint 25 ms Hann crossfade ramps onto pcmGain
+  const pcmGain = new Float32Array(len);
+  pcmGain.fill(otherGain);
+
+  const binSamples = ptBinSec * sr;
+  const fadeSamples = Math.max(1, Math.round((crossfadeMs / 1000) * sr));
+  const halfFade = Math.round(fadeSamples * 0.5);
+
+  let idx = 0;
+  while (idx < ptGridLen) {
+    if (binState[idx] === 0) {
+      idx++;
+      continue;
+    }
+    let endBin = idx;
+    while (endBin < ptGridLen && binState[endBin] > 0) endBin++;
+
+    const rawStart = Math.max(0, Math.floor(idx * binSamples));
+    const rawEnd = Math.min(len, Math.ceil(endBin * binSamples));
+
+    // Pre-attack Hann crossfade (25ms centered around onset)
+    const upStart = Math.max(0, rawStart - halfFade);
+    const upEnd = Math.min(len, upStart + fadeSamples);
+    const upLen = Math.max(1, upEnd - upStart);
+    for (let i = upStart; i < upEnd; i++) {
+      const t = (i - upStart) / upLen;
+      const hann = 0.5 * (1 - Math.cos(Math.PI * t));
+      const g = otherGain + (speakerGain - otherGain) * hann;
+      if (g > pcmGain[i]) pcmGain[i] = g;
+    }
+
+    // Sustain target speaker turn cleanly at speakerGain
+    const holdStart = Math.min(len, upEnd);
+    const downStart = Math.max(holdStart, rawEnd - halfFade);
+    for (let i = holdStart; i < downStart; i++) {
+      if (speakerGain > pcmGain[i]) pcmGain[i] = speakerGain;
+    }
+
+    // Post-release Hann crossfade (25ms down to otherGain = 0.001 / -60 dB)
+    const downEnd = Math.min(len, downStart + fadeSamples);
+    const downLen = Math.max(1, downEnd - downStart);
+    for (let i = downStart; i < downEnd; i++) {
+      const t = (i - downStart) / downLen;
+      const hann = 0.5 * (1 + Math.cos(Math.PI * t));
+      const g = otherGain + (speakerGain - otherGain) * hann;
+      if (g > pcmGain[i]) pcmGain[i] = g;
+    }
+
+    idx = endBin;
+  }
+
+  return {pcmGain, isOverlapPerBin, pointByBin, ptGridLen};
+}
+
+/**
+ * Applies STFT Wiener spectral separation (only during genuine simultaneous overlaps)
+ * and multiplies PCM samples directly by the 25 ms Hann crossfade turn-gain envelope
+ * (`0.001` = `-60 dB` outside the selected speaker's turns).
  */
 export function applyStftWienerAndTurnMask(
   sourceBuffer: AudioBuffer,
@@ -744,6 +1676,13 @@ export function applyStftWienerAndTurnMask(
     return channelsIn.map((ch) => new Float32Array(ch));
   }
 
+  const activeSpeakers = speakers.filter((s) =>
+    anySolo ? s.solo && !s.muted : !s.muted,
+  );
+  if (activeSpeakers.length === 0) {
+    return channelsIn.map(() => new Float32Array(len));
+  }
+
   const mono = new Float32Array(len);
   const ch0 = channelsIn[0];
   const ch1 = numChannels > 1 ? channelsIn[1] : ch0;
@@ -751,44 +1690,72 @@ export function applyStftWienerAndTurnMask(
     mono[i] = 0.5 * (ch0[i] + ch1[i]);
   }
 
-  const profiles = buildSpeakerSpectralProfiles(mono, sr, speakers, points);
-  const activeProfiles = profiles.filter((p) =>
-    anySolo ? p.speaker.solo && !p.speaker.muted : !p.speaker.muted,
-  );
-  const mutedProfiles = profiles.filter((p) =>
-    anySolo ? !p.speaker.solo || p.speaker.muted : p.speaker.muted,
-  );
-
-  // If all speakers are muted (nothing active), silence cleanly
-  if (activeProfiles.length === 0) {
-    return channelsIn.map(() => new Float32Array(len));
-  }
-
-  // Primary isolated speaker parameters (for selectivity, attenuation floor, release)
-  const primaryActive = activeProfiles[0].speaker;
-  const selectivity = primaryActive.vocalSelectivity ?? 55; // 0..100
-  const wienerExp = 1.0 + (Math.max(0, Math.min(100, selectivity)) / 100) * 3.0; // 1.0 .. 4.0
-  const otherAttenDb = primaryActive.otherTurnAttenuationDb ?? -48; // -12 .. -60
+  const primaryActive = activeSpeakers[0];
+  const selectivity = primaryActive.vocalSelectivity ?? 68; // 0..100
+  const wienerExp = 1.0 + (Math.max(0, Math.min(100, selectivity)) / 100) * 3.0;
+  const otherAttenDb = primaryActive.otherTurnAttenuationDb ?? -60;
   const otherGain = dbToLinearAttenuation(otherAttenDb);
-  const releaseMs = Math.max(10, Math.min(200, primaryActive.releaseMs ?? 50));
+  const crossfadeMs = Math.max(20, Math.min(200, primaryActive.releaseMs ?? 20));
+  const activeSet = new Set(activeSpeakers.map((s) => s.id));
+  const hasIsolation = anySolo || anyMuted;
 
-  // Build 10ms point lookup grid for diarization/manual Lasso/Eraser guidance
-  const ptBinSec = 0.01;
-  const ptGridLen = Math.ceil(sourceBuffer.duration / ptBinSec) + 2;
-  const pointByBin = new Array<AudioPoint3D | null>(ptGridLen).fill(null);
-  for (const pt of points) {
-    const b = Math.min(ptGridLen - 1, Math.max(0, Math.round(pt.time / ptBinSec)));
-    pointByBin[b] = pt;
+  // Build exact sample-level PCM turn envelope (0.0 = absolute silence on other speaker turns, 1.0 on target turns)
+  const {pcmGain, isOverlapPerBin, pointByBin, ptGridLen} = buildTurnPcmGainEnvelope(
+    len,
+    sr,
+    sourceBuffer.duration,
+    points,
+    activeSet,
+    hasIsolation ? otherGain : 1.0,
+    primaryActive.gain,
+    crossfadeMs,
+  );
+
+  // If isolating multiple non-primary speakers, honor each speaker's individual gain
+  if (activeSpeakers.length > 1) {
+    const gainById = new Map(activeSpeakers.map((s) => [s.id, s.gain]));
+    const ptBinSec = 0.01;
+    for (let i = 0; i < len; i++) {
+      if (pcmGain[i] <= Math.max(1e-6, otherGain * 1.1)) continue;
+      const b = Math.min(ptGridLen - 1, Math.floor(i / (sr * ptBinSec)));
+      const pt = pointByBin[b];
+      if (pt) {
+        const g = gainById.get(pt.speakerId) ?? primaryActive.gain;
+        pcmGain[i] = (pcmGain[i] / Math.max(0.01, primaryActive.gain)) * g;
+      }
+    }
   }
+
+  // Check if any genuine simultaneous overlap exists for active speakers; if not, direct PCM multiplication is exact & click-free
+  let hasAnyOverlap = false;
+  for (let b = 0; b < ptGridLen; b++) {
+    if (isOverlapPerBin[b] === 1) {
+      hasAnyOverlap = true;
+      break;
+    }
+  }
+
+  if (!hasAnyOverlap || !hasIsolation) {
+    return channelsIn.map((input) => {
+      const out = new Float32Array(len);
+      for (let i = 0; i < len; i++) {
+        out[i] = input[i] * pcmGain[i];
+      }
+      return out;
+    });
+  }
+
+  // Genuine simultaneous overlap exists -> apply 4096-pt STFT Wiener mask strictly inside overlap windows + pcmGain everywhere
+  const profiles = buildSpeakerSpectralProfiles(mono, sr, speakers, points);
+  const activeProfiles = profiles.filter((p) => activeSet.has(p.speaker.id));
+  const mutedProfiles = profiles.filter((p) => !activeSet.has(p.speaker.id));
 
   const half = STFT_FFT_SIZE >> 1;
   const binHz = sr / STFT_FFT_SIZE;
   const win = getHannWindow(STFT_WIN_SIZE);
-
   const numFrames = Math.max(1, Math.ceil((len - STFT_WIN_SIZE) / STFT_HOP) + 1);
-  const turnTargetPerFrame = new Float32Array(numFrames).fill(otherGain);
   const isOverlapFrame = new Uint8Array(numFrames);
-  const frameMasks: Float32Array[] = new Array(numFrames);
+  const frameMasks: Array<Float32Array | null> = new Array(numFrames).fill(null);
 
   const re = new Float32Array(STFT_FFT_SIZE);
   const im = new Float32Array(STFT_FFT_SIZE);
@@ -799,54 +1766,28 @@ export function applyStftWienerAndTurnMask(
   const combKeep = new Float32Array(half + 1);
   const combMute = new Float32Array(half + 1);
 
-  const activeSet = new Set(activeProfiles.map((p) => p.speaker.id));
+  const activeBaseF0s = activeProfiles.filter((p) => p.hasTrainingData).map((p) => p.f0);
+  const mutedBaseF0s = mutedProfiles.filter((p) => p.hasTrainingData).map((p) => p.f0);
 
   for (let f = 0; f < numFrames; f++) {
     const pos = Math.min(Math.max(0, len - STFT_WIN_SIZE), f * STFT_HOP);
     const centerTime = (pos + STFT_WIN_SIZE * 0.5) / sr;
-    const tBin = Math.min(ptGridLen - 1, Math.max(0, Math.round(centerTime / ptBinSec)));
-
-    // Inspect local +/- 20ms points for erasure & speaker assignment
-    let pt: AudioPoint3D | null = pointByBin[tBin];
-    if (!pt) {
-      for (let off = 1; off <= 2; off++) {
-        if (tBin - off >= 0 && pointByBin[tBin - off]) {
-          pt = pointByBin[tBin - off];
-          break;
-        }
-        if (tBin + off < ptGridLen && pointByBin[tBin + off]) {
-          pt = pointByBin[tBin + off];
-          break;
-        }
-      }
-    }
-
-    if (pt?.erased) {
-      turnTargetPerFrame[f] = Math.min(otherGain, 0.004);
-      const m = new Float32Array(half + 1).fill(Math.min(otherGain, 0.004));
-      frameMasks[f] = m;
+    const tBin = Math.min(ptGridLen - 1, Math.max(0, Math.round(centerTime / 0.01)));
+    if (isOverlapPerBin[tBin] !== 1 || mutedProfiles.length === 0) {
+      prevMask.fill(1);
       continue;
     }
 
-    // Forward STFT on 2048-sample Hann window zero-padded to 4096-pt FFT
-    let frameRmsSq = 0;
+    isOverlapFrame[f] = 1;
     re.fill(0);
     im.fill(0);
     for (let i = 0; i < STFT_WIN_SIZE; i++) {
-      const s = mono[pos + i];
-      frameRmsSq += s * s;
-      re[i] = s * win[i];
+      re[i] = mono[pos + i] * win[i];
     }
-    const frameRms = Math.sqrt(frameRmsSq / STFT_WIN_SIZE);
     fft(re, im);
-
     for (let b = 0; b <= half; b++) {
       magSq[b] = re[b] * re[b] + im[b] * im[b];
     }
-
-    // Score active & muted speakers in this STFT frame using harmonic comb (with competing F0 collision avoidance)
-    const activeBaseF0s = activeProfiles.filter((p) => p.hasTrainingData).map((p) => p.f0);
-    const mutedBaseF0s = mutedProfiles.filter((p) => p.hasTrainingData).map((p) => p.f0);
 
     let bestKeepComb = 0;
     let bestKeepF0 = activeProfiles[0].f0;
@@ -854,25 +1795,8 @@ export function applyStftWienerAndTurnMask(
     for (const prof of activeProfiles) {
       if (!prof.hasTrainingData) continue;
       const comb = findBestHarmonicComb(magSq, sr, STFT_FFT_SIZE, prof.f0, mutedBaseF0s);
-      // Octave-check against muted speakers: if a muted speaker has half this F0 with strong odd harmonics, discount false octave hit
-      let octavePenalty = 1;
-      for (const mp of mutedProfiles) {
-        if (Math.abs(comb.bestF0 - mp.f0 * 2) < mp.f0 * 0.28) {
-          const halfBin = Math.round(mp.f0 / binHz);
-          const odd3Bin = Math.round((mp.f0 * 3) / binHz);
-          const f0Bin = Math.round(comb.bestF0 / binHz);
-          const subEnergy =
-            (halfBin > 1 && halfBin < half ? magSq[halfBin] : 0) +
-            (odd3Bin > 1 && odd3Bin < half ? magSq[odd3Bin] : 0);
-          const mainEnergy = f0Bin > 1 && f0Bin < half ? magSq[f0Bin] : 1e-8;
-          if (subEnergy > mainEnergy * 0.55) {
-            octavePenalty = 0.04;
-          }
-        }
-      }
-      const adjusted = comb.harmonicEnergy * octavePenalty;
-      if (adjusted > bestKeepComb) {
-        bestKeepComb = adjusted;
+      if (comb.harmonicEnergy > bestKeepComb) {
+        bestKeepComb = comb.harmonicEnergy;
         bestKeepF0 = comb.bestF0;
         bestKeepProf = prof;
       }
@@ -880,28 +1804,12 @@ export function applyStftWienerAndTurnMask(
 
     let bestMuteComb = 0;
     let bestMuteF0 = mutedProfiles[0]?.f0 || 160;
-    let bestMuteProf = mutedProfiles[0] || null;
+    let bestMuteProf = mutedProfiles[0];
     for (const prof of mutedProfiles) {
       if (!prof.hasTrainingData) continue;
       const comb = findBestHarmonicComb(magSq, sr, STFT_FFT_SIZE, prof.f0, activeBaseF0s);
-      let octavePenalty = 1;
-      for (const ap of activeProfiles) {
-        if (Math.abs(comb.bestF0 - ap.f0 * 2) < ap.f0 * 0.28) {
-          const halfBin = Math.round(ap.f0 / binHz);
-          const odd3Bin = Math.round((ap.f0 * 3) / binHz);
-          const f0Bin = Math.round(comb.bestF0 / binHz);
-          const subEnergy =
-            (halfBin > 1 && halfBin < half ? magSq[halfBin] : 0) +
-            (odd3Bin > 1 && odd3Bin < half ? magSq[odd3Bin] : 0);
-          const mainEnergy = f0Bin > 1 && f0Bin < half ? magSq[f0Bin] : 1e-8;
-          if (subEnergy > mainEnergy * 0.55) {
-            octavePenalty = 0.04;
-          }
-        }
-      }
-      const adjusted = comb.harmonicEnergy * octavePenalty;
-      if (adjusted > bestMuteComb) {
-        bestMuteComb = adjusted;
+      if (comb.harmonicEnergy > bestMuteComb) {
+        bestMuteComb = comb.harmonicEnergy;
         bestMuteF0 = comb.bestF0;
         bestMuteProf = prof;
       }
@@ -911,155 +1819,72 @@ export function applyStftWienerAndTurnMask(
     const keepShare = bestKeepComb / totalComb;
     const muteShare = bestMuteComb / totalComb;
 
-    const assignedIsKeep = pt ? activeSet.has(pt.speakerId) : false;
-    const assignedIsMute = pt ? !activeSet.has(pt.speakerId) : false;
-    const pointFlaggedOverlap = Boolean(
-      pt?.secondarySpeakerId &&
-        ((activeSet.has(pt.speakerId) && !activeSet.has(pt.secondarySpeakerId)) ||
-          (!activeSet.has(pt.speakerId) && activeSet.has(pt.secondarySpeakerId))),
-    );
+    const bwHz = Math.max(7, Math.min(12, bestKeepF0 * 0.065));
+    const bwMuteHz = Math.max(7, Math.min(14, bestMuteF0 * 0.065));
+    combKeep.fill(0.005);
+    combMute.fill(0.005);
 
-    // Detect if this frame is pure Keep, pure Mute, silence, or simultaneous Overlap
-    const spectralOverlap =
-      mutedProfiles.length > 0 &&
-      frameRms > 0.012 &&
-      keepShare > 0.2 &&
-      muteShare > 0.2 &&
-      Math.abs(bestKeepF0 - bestMuteF0) > 16;
-
-    const isOverlap =
-      mutedProfiles.length > 0 && (pointFlaggedOverlap || spectralOverlap);
-
-    const frameMask = new Float32Array(half + 1);
-
-    if (frameRms < 0.008 && !assignedIsKeep) {
-      // Quiet room pause outside target speaker turns -> attenuate smoothly
-      turnTargetPerFrame[f] = otherGain;
-      frameMask.fill(1);
-    } else if (isOverlap && bestMuteProf) {
-      // Simultaneous dialogue overlap -> full STFT Wiener harmonic + formant mask
-      isOverlapFrame[f] = 1;
-      turnTargetPerFrame[f] = bestKeepProf.speaker.gain;
-
-      const bwHz = Math.max(9, Math.min(14, bestKeepF0 * 0.075));
-      const bwMuteHz = Math.max(9, Math.min(16, bestMuteF0 * 0.075));
-
-      combKeep.fill(0.015);
-      combMute.fill(0.015);
-
-      for (let m = 1; m <= 16; m++) {
-        const fK = bestKeepF0 * m;
-        if (fK <= 4600) {
-          const bMin = Math.max(1, Math.floor((fK - bwHz * 2.2) / binHz));
-          const bMax = Math.min(half, Math.ceil((fK + bwHz * 2.2) / binHz));
-          for (let b = bMin; b <= bMax; b++) {
-            const df = (b * binHz - fK) / bwHz;
-            combKeep[b] = Math.max(combKeep[b], Math.exp(-0.5 * df * df));
-          }
-        }
-        const fM = bestMuteF0 * m;
-        if (fM <= 4600) {
-          const bMin = Math.max(1, Math.floor((fM - bwMuteHz * 2.2) / binHz));
-          const bMax = Math.min(half, Math.ceil((fM + bwMuteHz * 2.2) / binHz));
-          for (let b = bMin; b <= bMax; b++) {
-            const df = (b * binHz - fM) / bwMuteHz;
-            combMute[b] = Math.max(combMute[b], Math.exp(-0.5 * df * df));
-          }
+    for (let m = 1; m <= 20; m++) {
+      const fK = bestKeepF0 * m;
+      if (fK <= 5000) {
+        const bMin = Math.max(1, Math.floor((fK - bwHz * 2.2) / binHz));
+        const bMax = Math.min(half, Math.ceil((fK + bwHz * 2.2) / binHz));
+        for (let b = bMin; b <= bMax; b++) {
+          const df = (b * binHz - fK) / bwHz;
+          combKeep[b] = Math.max(combKeep[b], Math.exp(-0.5 * df * df));
         }
       }
-
-      const wKeep = Math.max(0.25, keepShare);
-      const wMute = Math.max(0.25, muteShare);
-
-      for (let b = 0; b <= half; b++) {
-        const freq = b * binHz;
-        const harmonicBlend = freq <= 4200 ? 0.94 : 0.3;
-        const eA =
-          wKeep *
-          bestKeepProf.spectralEnv[b] *
-          (harmonicBlend * combKeep[b] + (1 - harmonicBlend));
-        const eB =
-          wMute *
-          bestMuteProf.spectralEnv[b] *
-          (harmonicBlend * combMute[b] + (1 - harmonicBlend));
-        keepEnergy[b] = eA;
-        muteEnergy[b] = eB;
+      const fM = bestMuteF0 * m;
+      if (fM <= 5000) {
+        const bMin = Math.max(1, Math.floor((fM - bwMuteHz * 2.2) / binHz));
+        const bMax = Math.min(half, Math.ceil((fM + bwMuteHz * 2.2) / binHz));
+        for (let b = bMin; b <= bMax; b++) {
+          const df = (b * binHz - fM) / bwMuteHz;
+          combMute[b] = Math.max(combMute[b], Math.exp(-0.5 * df * df));
+        }
       }
-
-      // Compute Wiener ratio M_A(t, f)^p
-      const rawMask = new Float32Array(half + 1);
-      for (let b = 0; b <= half; b++) {
-        const ea2 = keepEnergy[b] * keepEnergy[b];
-        const eb2 = muteEnergy[b] * muteEnergy[b];
-        const wiener = ea2 / (ea2 + eb2 + 1e-12);
-        rawMask[b] = Math.max(otherGain, Math.pow(wiener, wienerExp));
-      }
-
-      // Sharp bin resolution below 800 Hz (to separate close F0s), light smoothing above 800 Hz
-      for (let b = 0; b <= half; b++) {
-        const left = rawMask[Math.max(0, b - 1)];
-        const mid = rawMask[b];
-        const right = rawMask[Math.min(half, b + 1)];
-        const freq = b * binHz;
-        const specSmoothed =
-          freq < 800
-            ? 0.02 * left + 0.96 * mid + 0.02 * right
-            : 0.12 * left + 0.76 * mid + 0.12 * right;
-        const tempSmoothed = 0.78 * specSmoothed + 0.22 * prevMask[b];
-        frameMask[b] = tempSmoothed;
-        prevMask[b] = tempSmoothed;
-      }
-    } else if (
-      (assignedIsMute && keepShare < 0.62) ||
-      (!assignedIsKeep && muteShare > 0.56)
-    ) {
-      // Non-target speaker turn -> silence/attenuate cleanly to otherTurnAttenuationDb (-48 dB default)
-      turnTargetPerFrame[f] = otherGain;
-      frameMask.fill(1);
-    } else if (assignedIsKeep || keepShare >= 0.45) {
-      // Pure target speaker turn -> crisp natural pass-through
-      const spGain =
-        pt && activeSet.has(pt.speakerId)
-          ? (speakers.find((s) => s.id === pt.speakerId)?.gain ?? bestKeepProf.speaker.gain)
-          : bestKeepProf.speaker.gain;
-      turnTargetPerFrame[f] = spGain;
-      frameMask.fill(1);
-      prevMask.fill(1);
-    } else {
-      turnTargetPerFrame[f] = otherGain;
-      frameMask.fill(1);
     }
 
+    const wKeep = Math.max(0.04, keepShare);
+    const wMute = Math.max(0.04, muteShare);
+    for (let b = 0; b <= half; b++) {
+      const freq = b * binHz;
+      const harmonicBlend = freq <= 4800 ? 0.96 : 0.35;
+      keepEnergy[b] =
+        wKeep *
+        bestKeepProf.spectralEnv[b] *
+        (harmonicBlend * combKeep[b] + (1 - harmonicBlend));
+      muteEnergy[b] =
+        wMute *
+        bestMuteProf.spectralEnv[b] *
+        (harmonicBlend * combMute[b] + (1 - harmonicBlend));
+    }
+
+    const rawMask = new Float32Array(half + 1);
+    for (let b = 0; b <= half; b++) {
+      const ea2 = keepEnergy[b] * keepEnergy[b];
+      const eb2 = muteEnergy[b] * muteEnergy[b];
+      const wiener = ea2 / (ea2 + eb2 + 1e-12);
+      rawMask[b] = Math.max(otherGain, Math.pow(wiener, wienerExp));
+    }
+
+    const frameMask = new Float32Array(half + 1);
+    for (let b = 0; b <= half; b++) {
+      const left = rawMask[Math.max(0, b - 1)];
+      const mid = rawMask[b];
+      const right = rawMask[Math.min(half, b + 1)];
+      const freq = b * binHz;
+      const specSmoothed =
+        freq < 800
+          ? 0.02 * left + 0.96 * mid + 0.02 * right
+          : 0.12 * left + 0.76 * mid + 0.12 * right;
+      const tempSmoothed = 0.78 * specSmoothed + 0.22 * prevMask[b];
+      frameMask[b] = tempSmoothed;
+      prevMask[b] = tempSmoothed;
+    }
     frameMasks[f] = frameMask;
   }
 
-  // Smooth sample-level gain envelope with 12ms lookahead, 25ms attack crossfade, and configurable Release (10..200ms)
-  const lookaheadSamples = Math.round(0.012 * sr);
-  const attackSamples = Math.max(1, Math.round(0.025 * sr)); // 25ms crossfade
-  const releaseSamples = Math.max(1, Math.round((releaseMs / 1000) * sr));
-  const attackStep = 1 / attackSamples;
-  const releaseCoeff = Math.exp(-5.5 / releaseSamples);
-
-  const smoothTurnGain = new Float32Array(len);
-  let env = turnTargetPerFrame[0] ?? otherGain;
-
-  for (let i = 0; i < len; i++) {
-    const lookIdx = Math.min(len - 1, i + lookaheadSamples);
-    const frameIdx = Math.min(numFrames - 1, Math.floor(lookIdx / STFT_HOP));
-    const target = turnTargetPerFrame[frameIdx];
-
-    if (target > env) {
-      // 25 ms smooth attack crossfade
-      env = Math.min(target, env + attackStep * Math.max(0.25, target - otherGain));
-    } else if (target < env) {
-      // Smooth configurable release (10..200 ms)
-      env = env * releaseCoeff + target * (1 - releaseCoeff);
-      if (Math.abs(env - target) < 1e-5) env = target;
-    }
-    smoothTurnGain[i] = env;
-  }
-
-  // Reconstruct each audio channel via WOLA STFT + apply smoothTurnGain
   const outputs: Float32Array[] = [];
   const normBuf = new Float32Array(len);
   for (let f = 0; f < numFrames; f++) {
@@ -1077,7 +1902,7 @@ export function applyStftWienerAndTurnMask(
       const pos = Math.min(Math.max(0, len - STFT_WIN_SIZE), f * STFT_HOP);
       const mask = frameMasks[f];
 
-      if (isOverlapFrame[f]) {
+      if (isOverlapFrame[f] && mask) {
         re.fill(0);
         im.fill(0);
         for (let i = 0; i < STFT_WIN_SIZE; i++) {
@@ -1102,17 +1927,17 @@ export function applyStftWienerAndTurnMask(
           out[pos + i] += re[i] * win[i];
         }
       } else {
-        // Pure non-overlap frame: exact WOLA pass-through (zero spectral distortion)
         for (let i = 0; i < STFT_WIN_SIZE; i++) {
           out[pos + i] += input[pos + i] * win[i] * win[i];
         }
       }
     }
 
+    // Direct sample-level multiplication of PCM samples by the 25ms Hann crossfade turn envelope
     for (let i = 0; i < len; i++) {
       const n = normBuf[i];
       const normalized = n > 1e-6 ? out[i] / n : input[i];
-      out[i] = normalized * smoothTurnGain[i];
+      out[i] = normalized * pcmGain[i];
     }
 
     outputs.push(out);
@@ -1123,8 +1948,7 @@ export function applyStftWienerAndTurnMask(
 
 /**
  * Combines MossFormer2 neural separated speaker streams (/api/media/speech_sep.onnx)
- * with surgical turn gain masking (-48 to -60 dB), 25ms crossfade, eraser points,
- * and selectivity refinement.
+ * with direct PCM turn-gain masking (-60 dB = 0.001 on other speaker turns, 25ms Hann crossfade).
  */
 function renderNeuralSeparatedChannels(
   sourceBuffer: AudioBuffer,
@@ -1144,58 +1968,23 @@ function renderNeuralSeparatedChannels(
     return Array.from({length: numChannels}, () => new Float32Array(len));
   }
 
-  const ptBinSec = 0.01;
-  const ptGridLen = Math.ceil(sourceBuffer.duration / ptBinSec) + 2;
-  const pointByBin = new Array<AudioPoint3D | null>(ptGridLen).fill(null);
-  for (const pt of points) {
-    const b = Math.min(ptGridLen - 1, Math.max(0, Math.round(pt.time / ptBinSec)));
-    pointByBin[b] = pt;
-  }
-
   const primary = activeSpeakers[0];
-  const otherAttenDb = primary.otherTurnAttenuationDb ?? -48;
+  const otherAttenDb = primary.otherTurnAttenuationDb ?? -60;
   const otherGain = dbToLinearAttenuation(otherAttenDb);
-  const releaseMs = Math.max(10, Math.min(200, primary.releaseMs ?? 50));
+  const crossfadeMs = Math.max(20, Math.min(200, primary.releaseMs ?? 20));
   const activeSet = new Set(activeSpeakers.map((s) => s.id));
+  const hasIsolation = anySolo || speakers.some((s) => s.muted);
 
-  // Build smoothed turn mask over 10ms bins so non-target turns still drop cleanly to otherAttenDb
-  const turnTarget = new Float32Array(ptGridLen).fill(1);
-  for (let b = 0; b < ptGridLen; b++) {
-    const pt = pointByBin[b];
-    if (!pt) continue;
-    if (pt.erased) {
-      turnTarget[b] = Math.min(otherGain, 0.004);
-      continue;
-    }
-    const ownActive = activeSet.has(pt.speakerId);
-    const secActive = pt.secondarySpeakerId ? activeSet.has(pt.secondarySpeakerId) : false;
-    if (!ownActive && !secActive) {
-      turnTarget[b] = otherGain;
-    } else {
-      turnTarget[b] = 1;
-    }
-  }
-
-  const lookaheadSamples = Math.round(0.012 * sr);
-  const attackSamples = Math.max(1, Math.round(0.025 * sr));
-  const releaseSamples = Math.max(1, Math.round((releaseMs / 1000) * sr));
-  const attackStep = 1 / attackSamples;
-  const releaseCoeff = Math.exp(-5.5 / releaseSamples);
-
-  const smoothGate = new Float32Array(len);
-  let env = turnTarget[0] ?? 1;
-  for (let i = 0; i < len; i++) {
-    const lookTime = Math.min(sourceBuffer.duration, (i + lookaheadSamples) / sr);
-    const b = Math.min(ptGridLen - 1, Math.max(0, Math.round(lookTime / ptBinSec)));
-    const target = turnTarget[b];
-    if (target > env) {
-      env = Math.min(target, env + attackStep * Math.max(0.25, target - otherGain));
-    } else if (target < env) {
-      env = env * releaseCoeff + target * (1 - releaseCoeff);
-      if (Math.abs(env - target) < 1e-5) env = target;
-    }
-    smoothGate[i] = env;
-  }
+  const {pcmGain} = buildTurnPcmGainEnvelope(
+    len,
+    sr,
+    sourceBuffer.duration,
+    points,
+    activeSet,
+    hasIsolation ? otherGain : 1.0,
+    1.0,
+    crossfadeMs,
+  );
 
   const mixedNeural = new Float32Array(len);
   let usedAnyStream = false;
@@ -1213,20 +2002,19 @@ function renderNeuralSeparatedChannels(
     return applyStftWienerAndTurnMask(sourceBuffer, points, speakers);
   }
 
-  // Apply gentle stereo pan preservation from original L/R channels
   const ch0In = sourceBuffer.getChannelData(0);
   const ch1In = numChannels > 1 ? sourceBuffer.getChannelData(1) : ch0In;
   const outputs: Float32Array[] = Array.from({length: numChannels}, () => new Float32Array(len));
 
   for (let i = 0; i < len; i++) {
-    const gated = mixedNeural[i] * smoothGate[i];
+    const gated = mixedNeural[i] * pcmGain[i];
     if (numChannels === 1) {
       outputs[0][i] = gated;
     } else {
       const lAbs = Math.abs(ch0In[i]);
       const rAbs = Math.abs(ch1In[i]);
       const sumAbs = lAbs + rAbs + 1e-6;
-      const panBias = (rAbs - lAbs) / sumAbs; // -1..1
+      const panBias = (rAbs - lAbs) / sumAbs;
       const gainL = 1 - Math.max(0, panBias) * 0.25;
       const gainR = 1 - Math.max(0, -panBias) * 0.25;
       outputs[0][i] = gated * gainL;
@@ -1238,9 +2026,137 @@ function renderNeuralSeparatedChannels(
 }
 
 /**
+ * Converts spherical binaural coordinates (Azimuth -180..+180, Elevation -45..+45, Distance 0.5..5.0m)
+ * into Web Audio listener-relative Cartesian coordinates (+X right, +Y up, -Z front).
+ */
+export function binauralSphericalToCartesian(b: BinauralPosition): {
+  x: number;
+  y: number;
+  z: number;
+} {
+  const az = (b.azimuthDeg * Math.PI) / 180;
+  const el = (b.elevationDeg * Math.PI) / 180;
+  const d = Math.max(0.5, Math.min(5.0, b.distanceM));
+  return {
+    x: d * Math.cos(el) * Math.sin(az),
+    y: d * Math.sin(el),
+    z: -d * Math.cos(el) * Math.cos(az),
+  };
+}
+
+/**
+ * VAD-guided "Studio Presence" Harmonic Resynthesis (3.5-10 kHz upper harmonics + 110-220 Hz proximity warmth).
+ * Rescues distant/off-axis voices without boosting room hiss during pauses.
+ */
+function applyStudioPresenceToChannels(
+  channels: Float32Array[],
+  sr: number,
+  points: AudioPoint3D[],
+  presencePct: number,
+  targetSpeakerId?: string,
+): Float32Array[] {
+  const amt = Math.max(0, Math.min(100, presencePct)) / 100;
+  if (amt <= 0.01 || channels.length === 0) return channels;
+
+  const len = channels[0].length;
+  const ptBinSec = 0.01;
+  const gridLen = Math.ceil(len / (sr * ptBinSec)) + 2;
+  const vadBin = new Float32Array(gridLen);
+  for (const pt of points) {
+    if (pt.erased) continue;
+    if (targetSpeakerId && pt.speakerId !== targetSpeakerId && pt.secondarySpeakerId !== targetSpeakerId) {
+      continue;
+    }
+    const b = Math.min(gridLen - 1, Math.max(0, Math.round(pt.time / ptBinSec)));
+    // Soft breath & consonant hangover around active speech bins
+    vadBin[b] = Math.max(vadBin[b], Math.min(1, pt.rms * 14));
+    if (b + 1 < gridLen) vadBin[b + 1] = Math.max(vadBin[b + 1], Math.min(1, pt.rms * 10));
+    if (b - 1 >= 0) vadBin[b - 1] = Math.max(vadBin[b - 1], Math.min(1, pt.rms * 10));
+  }
+
+  // Filter coefficients (1-pole / 2-pole SVF for crisp real-time harmonic & warmth shaping)
+  const dt = 1 / sr;
+  const hpMidAlpha = 1 / (1 + 2 * Math.PI * 1300 * dt);
+  const lpMidAlpha = (2 * Math.PI * 3800 * dt) / (1 + 2 * Math.PI * 3800 * dt);
+  const hpAirAlpha = 1 / (1 + 2 * Math.PI * 3400 * dt);
+  const lpAirAlpha = (2 * Math.PI * 10000 * dt) / (1 + 2 * Math.PI * 10000 * dt);
+  const hpWarmAlpha = 1 / (1 + 2 * Math.PI * 105 * dt);
+  const lpWarmAlpha = (2 * Math.PI * 225 * dt) / (1 + 2 * Math.PI * 225 * dt);
+
+  return channels.map((src) => {
+    const out = new Float32Array(len);
+    let gateEnv = 0;
+
+    let hpMidPrevIn = 0;
+    let hpMidPrevOut = 0;
+    let lpMidState = 0;
+
+    let hpAirPrevIn = 0;
+    let hpAirPrevOut = 0;
+    let lpAirState = 0;
+
+    let hpWarmPrevIn = 0;
+    let hpWarmPrevOut = 0;
+    let lpWarmState = 0;
+
+    for (let i = 0; i < len; i++) {
+      const x = src[i];
+      const b = Math.min(gridLen - 1, Math.floor(i / (sr * ptBinSec)));
+      const targetGate = points.length > 0 ? vadBin[b] : Math.min(1, Math.abs(x) * 16);
+      gateEnv = targetGate > gateEnv ? gateEnv * 0.96 + targetGate * 0.04 : gateEnv * 0.997 + targetGate * 0.003;
+
+      // 1. Mid vocal band (1.3-3.8 kHz) -> nonlinear harmonic synthesis -> 3.4-10 kHz air harmonics
+      hpMidPrevOut = hpMidAlpha * (hpMidPrevOut + x - hpMidPrevIn);
+      hpMidPrevIn = x;
+      lpMidState += lpMidAlpha * (hpMidPrevOut - lpMidState);
+
+      const exc = Math.tanh(lpMidState * 3.4) + 0.32 * lpMidState * lpMidState - lpMidState;
+      hpAirPrevOut = hpAirAlpha * (hpAirPrevOut + exc - hpAirPrevIn);
+      hpAirPrevIn = exc;
+      lpAirState += lpAirAlpha * (hpAirPrevOut - lpAirState);
+
+      // 2. Proximity warmth band (105-225 Hz)
+      hpWarmPrevOut = hpWarmAlpha * (hpWarmPrevOut + x - hpWarmPrevIn);
+      hpWarmPrevIn = x;
+      lpWarmState += lpWarmAlpha * (hpWarmPrevOut - lpWarmState);
+
+      const enriched = x + (lpAirState * 0.58 + lpWarmState * 0.48) * amt * gateEnv;
+      out[i] = Math.max(-0.98, Math.min(0.98, enriched));
+    }
+    return out;
+  });
+}
+
+function buildDeReverbAndWindPreChannels(
+  channels: Float32Array[],
+  cleanup: CleanupSettings,
+): Float32Array[] {
+  return channels.map((src) => {
+    const dst = new Float32Array(src.length);
+    let envFollower = 0;
+    for (let i = 0; i < src.length; i++) {
+      let sample = src[i];
+      if (cleanup.deReverb) {
+        const abs = Math.abs(sample);
+        envFollower = abs > envFollower ? abs : envFollower * 0.9965 + abs * 0.0035;
+        if (envFollower < 0.045) {
+          sample *= Math.max(0.22, envFollower / 0.045);
+        }
+      }
+      if (cleanup.windPop && Math.abs(sample) > 0.72) {
+        sample = Math.sign(sample) * (0.72 + (Math.abs(sample) - 0.72) * 0.25);
+      }
+      dst[i] = sample;
+    }
+    return dst;
+  });
+}
+
+/**
  * Offline Web Audio DSP pipeline applying MossFormer2 neural separation (when R2/local
  * ONNX models are available) or STFT Wiener separation + turn gain masking,
- * followed by optional ONNX Denoise and the 5 rodaje artifact cleaners.
+ * Studio Presence harmonic resynthesis, optional 3D HRTF Binaural PannerNode spatialization,
+ * ONNX Denoise, and the 5 rodaje artifact cleaners.
  */
 export async function renderCleanedAudioBuffer(
   sourceBuffer: AudioBuffer,
@@ -1248,34 +2164,47 @@ export async function renderCleanedAudioBuffer(
   cleanup: CleanupSettings,
   points: AudioPoint3D[],
   speakers: SpeakerCharacter[],
+  options?: {
+    targetSampleRate?: number;
+    cachedNeuralStreams?: Map<string, Float32Array> | null;
+  },
 ): Promise<AudioBuffer> {
-  const sr = sourceBuffer.sampleRate;
-  const offline = new OfflineAudioContext(
-    sourceBuffer.numberOfChannels,
-    sourceBuffer.length,
-    sr,
-  );
+  const srcSr = sourceBuffer.sampleRate;
+  const targetSr = options?.targetSampleRate || srcSr;
+  const targetLen =
+    targetSr === srcSr
+      ? sourceBuffer.length
+      : Math.max(1, Math.round((sourceBuffer.length * targetSr) / srcSr));
 
   const anySolo = speakers.some((s) => s.solo);
   const anyMuted = speakers.some((s) => s.muted);
   const anyGainChanged = speakers.some((s) => Math.abs(s.gain - 1) > 0.01);
   const anyErased = points.some((p) => p.erased);
-  const needsSpeakerSeparation = anySolo || anyMuted || anyGainChanged || anyErased;
+  const activeSpeakers = speakers.filter((s) => (anySolo ? s.solo && !s.muted : !s.muted));
+  const anyBinauralActive = activeSpeakers.some((s) => s.binaural?.enabled);
+  const outChannels = anyBinauralActive ? 2 : sourceBuffer.numberOfChannels;
+
+  const offline = new OfflineAudioContext(outChannels, targetLen, targetSr);
 
   const ch0 = sourceBuffer.getChannelData(0);
   const ch1 = sourceBuffer.numberOfChannels > 1 ? sourceBuffer.getChannelData(1) : ch0;
   const mono = new Float32Array(sourceBuffer.length);
   for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
 
-  // 1. Optional ONNX Neural Denoise (/api/media/denoise.onnx) before separation when dereverb/cleanup active
+  // 1. Optional ONNX Neural Denoise (/api/media/denoise.onnx)
   let workingBuffer = sourceBuffer;
   if (cleanup.deReverb || cleanup.windPop || cleanup.electricalHum) {
-    const denoiseRes = await runNeuralDenoise(mono, sr);
+    const denoiseRes = await runNeuralDenoise(mono, srcSr);
     if (denoiseRes.usedNeural) {
-      const denoisedBuf = offline.createBuffer(
+      const tempCtx = new OfflineAudioContext(
         sourceBuffer.numberOfChannels,
         sourceBuffer.length,
-        sr,
+        srcSr,
+      );
+      const denoisedBuf = tempCtx.createBuffer(
+        sourceBuffer.numberOfChannels,
+        sourceBuffer.length,
+        srcSr,
       );
       for (let ch = 0; ch < sourceBuffer.numberOfChannels; ch++) {
         denoisedBuf.getChannelData(ch).set(denoiseRes.cleaned);
@@ -1284,71 +2213,28 @@ export async function renderCleanedAudioBuffer(
     }
   }
 
-  // 2. Neural Speech Separation (MossFormer2 16kHz [1, 64000] Hann blocks) or STFT Wiener fallback
-  let separatedChannels: Float32Array[] | null = null;
-  if (needsSpeakerSeparation) {
+  // Reuse pre-separated MossFormer2 streams from automatic import when available
+  const needsSpeakerSeparation = anySolo || anyMuted || anyGainChanged || anyErased || anyBinauralActive;
+  let neuralStreams: Map<string, Float32Array> | null =
+    options?.cachedNeuralStreams && options.cachedNeuralStreams.size > 0
+      ? options.cachedNeuralStreams
+      : null;
+  if (!neuralStreams && needsSpeakerSeparation && activeSpeakers.length > 0) {
     const workMono = new Float32Array(workingBuffer.length);
     const w0 = workingBuffer.getChannelData(0);
     const w1 = workingBuffer.numberOfChannels > 1 ? workingBuffer.getChannelData(1) : w0;
     for (let i = 0; i < workMono.length; i++) workMono[i] = 0.5 * (w0[i] + w1[i]);
-
-    const neuralSep = await runNeuralSpeechSeparation(workMono, sr, speakers, points);
+    const neuralSep = await runNeuralSpeechSeparation(workMono, srcSr, speakers, points);
     if (neuralSep?.usedNeural && neuralSep.streamsBySpeakerId.size > 0) {
-      const activeSpeakers = speakers.filter((s) => (anySolo ? s.solo && !s.muted : !s.muted));
-      const allActiveCovered = activeSpeakers.every((s) => neuralSep.streamsBySpeakerId.has(s.id));
-      if (allActiveCovered && activeSpeakers.length > 0) {
-        separatedChannels = renderNeuralSeparatedChannels(
-          workingBuffer,
-          points,
-          speakers,
-          neuralSep.streamsBySpeakerId,
-        );
-      }
+      neuralStreams = neuralSep.streamsBySpeakerId;
     }
   }
 
-  if (!separatedChannels) {
-    separatedChannels = applyStftWienerAndTurnMask(workingBuffer, points, speakers);
-  }
+  // Create shared post-filter master bus (5 rodaje cleaners + environment EQ + compressor)
+  const busEntry = offline.createGain();
+  busEntry.gain.value = 1;
+  let head: AudioNode = busEntry;
 
-  const preBuffer = offline.createBuffer(
-    sourceBuffer.numberOfChannels,
-    sourceBuffer.length,
-    sr,
-  );
-
-  for (let ch = 0; ch < sourceBuffer.numberOfChannels; ch++) {
-    const src = separatedChannels[ch];
-    const dst = preBuffer.getChannelData(ch);
-    let envFollower = 0;
-
-    for (let i = 0; i < src.length; i++) {
-      let sample = src[i];
-
-      // De-Reverb downward envelope expander
-      if (cleanup.deReverb) {
-        const abs = Math.abs(sample);
-        envFollower = abs > envFollower ? abs : envFollower * 0.9965 + abs * 0.0035;
-        if (envFollower < 0.045) {
-          sample *= Math.max(0.22, envFollower / 0.045);
-        }
-      }
-
-      // Wind/Popping plosive soft-knee suppression
-      if (cleanup.windPop && Math.abs(sample) > 0.72) {
-        sample = Math.sign(sample) * (0.72 + (Math.abs(sample) - 0.72) * 0.25);
-      }
-
-      dst[i] = sample;
-    }
-  }
-
-  const srcNode = offline.createBufferSource();
-  srcNode.buffer = preBuffer;
-
-  let head: AudioNode = srcNode;
-
-  // 1. Boom Thump (< 120 Hz surgical HPF)
   if (cleanup.boomThump) {
     const hpf = offline.createBiquadFilter();
     hpf.type = 'highpass';
@@ -1358,7 +2244,6 @@ export async function renderCleanedAudioBuffer(
     head = hpf;
   }
 
-  // 2. Wind / Popping (85-110 Hz steep HPF)
   if (cleanup.windPop) {
     const windHpf = offline.createBiquadFilter();
     windHpf.type = 'highpass';
@@ -1368,7 +2253,6 @@ export async function renderCleanedAudioBuffer(
     head = windHpf;
   }
 
-  // 3. Electrical Hum / AC (50 Hz Chile/EU & 60 Hz + 100/120 Hz surgical Notches)
   if (cleanup.electricalHum) {
     for (const freq of [50, 60, 100, 120]) {
       const notch = offline.createBiquadFilter();
@@ -1380,7 +2264,6 @@ export async function renderCleanedAudioBuffer(
     }
   }
 
-  // 4. Lavalier Clothes Rustle (2.5 - 7.5 kHz adaptive notch/dip)
   if (cleanup.lavalierRustle) {
     const dip1 = offline.createBiquadFilter();
     dip1.type = 'peaking';
@@ -1399,7 +2282,6 @@ export async function renderCleanedAudioBuffer(
     head = dip2;
   }
 
-  // 5. Environment Acoustic Profile
   const envPresence = offline.createBiquadFilter();
   envPresence.type = 'peaking';
   if (environment === 'Calle / Exterior') {
@@ -1418,7 +2300,6 @@ export async function renderCleanedAudioBuffer(
   head.connect(envPresence);
   head = envPresence;
 
-  // Broadcast dialogue safety compressor
   const comp = offline.createDynamicsCompressor();
   comp.threshold.value = -18;
   comp.knee.value = 12;
@@ -1428,13 +2309,254 @@ export async function renderCleanedAudioBuffer(
   head.connect(comp);
   comp.connect(offline.destination);
 
-  srcNode.start(0);
-  return offline.startRendering();
+  if (anyBinauralActive && activeSpeakers.length > 0) {
+    // Route each active speaker independently through Studio Presence + Web Audio HRTF PannerNode
+    for (const sp of activeSpeakers) {
+      const soloSpeakerList = speakers.map((s) => ({
+        ...s,
+        solo: s.id === sp.id,
+        muted: s.id !== sp.id,
+      }));
+      let spChannels: Float32Array[];
+      if (neuralStreams && neuralStreams.has(sp.id)) {
+        spChannels = renderNeuralSeparatedChannels(
+          workingBuffer,
+          points,
+          soloSpeakerList,
+          neuralStreams,
+        );
+      } else {
+        spChannels = applyStftWienerAndTurnMask(workingBuffer, points, soloSpeakerList);
+      }
+
+      if ((sp.studioPresence ?? 0) > 0) {
+        spChannels = applyStudioPresenceToChannels(
+          spChannels,
+          srcSr,
+          points,
+          sp.studioPresence,
+          sp.id,
+        );
+      }
+      spChannels = buildDeReverbAndWindPreChannels(spChannels, cleanup);
+
+      if (sp.binaural?.enabled) {
+        const monoSp = new Float32Array(spChannels[0].length);
+        const c0 = spChannels[0];
+        const c1 = spChannels[1] || c0;
+        for (let i = 0; i < monoSp.length; i++) monoSp[i] = 0.5 * (c0[i] + c1[i]);
+        const resampled =
+          targetSr === srcSr ? monoSp : resampleFloat32(monoSp, srcSr, targetSr, targetLen);
+        const spBuf = offline.createBuffer(1, resampled.length, targetSr);
+        spBuf.getChannelData(0).set(resampled);
+
+        const spSrc = offline.createBufferSource();
+        spSrc.buffer = spBuf;
+
+        const panner = offline.createPanner();
+        panner.panningModel = 'HRTF';
+        panner.distanceModel = 'inverse';
+        panner.refDistance = 1.0;
+        panner.maxDistance = 10.0;
+        panner.rolloffFactor = 1.05;
+        const pos = binauralSphericalToCartesian(sp.binaural);
+        panner.positionX.value = pos.x;
+        panner.positionY.value = pos.y;
+        panner.positionZ.value = pos.z;
+        spSrc.connect(panner);
+        panner.connect(busEntry);
+        spSrc.start(0);
+      } else {
+        const resampledChans =
+          targetSr === srcSr
+            ? spChannels
+            : spChannels.map((ch) => resampleFloat32(ch, srcSr, targetSr, targetLen));
+        const spBuf = offline.createBuffer(
+          resampledChans.length,
+          resampledChans[0].length,
+          targetSr,
+        );
+        for (let ch = 0; ch < resampledChans.length; ch++) {
+          spBuf.getChannelData(ch).set(resampledChans[ch]);
+        }
+        const spSrc = offline.createBufferSource();
+        spSrc.buffer = spBuf;
+        spSrc.connect(busEntry);
+        spSrc.start(0);
+      }
+    }
+  } else {
+    // Single-pass fast mix path + active speaker Studio Presence
+    let separatedChannels: Float32Array[] | null = null;
+    if (
+      needsSpeakerSeparation &&
+      neuralStreams &&
+      activeSpeakers.length > 0 &&
+      activeSpeakers.every((s) => neuralStreams!.has(s.id))
+    ) {
+      separatedChannels = renderNeuralSeparatedChannels(
+        workingBuffer,
+        points,
+        speakers,
+        neuralStreams,
+      );
+    }
+
+    if (!separatedChannels) {
+      separatedChannels = applyStftWienerAndTurnMask(workingBuffer, points, speakers);
+    }
+
+    const maxPresence = activeSpeakers.reduce(
+      (max, sp) => Math.max(max, sp.studioPresence ?? 0),
+      0,
+    );
+    if (maxPresence > 0) {
+      const targetId = activeSpeakers.length === 1 ? activeSpeakers[0].id : undefined;
+      separatedChannels = applyStudioPresenceToChannels(
+        separatedChannels,
+        srcSr,
+        points,
+        maxPresence,
+        targetId,
+      );
+    }
+
+    const preCleaned = buildDeReverbAndWindPreChannels(separatedChannels, cleanup);
+    const resampledPre =
+      targetSr === srcSr
+        ? preCleaned
+        : preCleaned.map((ch) => resampleFloat32(ch, srcSr, targetSr, targetLen));
+    const preBuffer = offline.createBuffer(
+      resampledPre.length,
+      resampledPre[0].length,
+      targetSr,
+    );
+    for (let ch = 0; ch < resampledPre.length; ch++) {
+      preBuffer.getChannelData(ch).set(resampledPre[ch]);
+    }
+    const srcNode = offline.createBufferSource();
+    srcNode.buffer = preBuffer;
+    srcNode.connect(busEntry);
+    srcNode.start(0);
+  }
+
+  const rendered = await offline.startRendering();
+
+  // Final guaranteed PCM sample-level gate (0.0 = absolute silence on non-target turns with 20ms Hann crossfade)
+  // so Biquad/Compressor release tails can never bleed into muted turns or exported WAVs.
+  if ((anySolo || anyMuted) && !anyBinauralActive && activeSpeakers.length > 0 && points.length > 0) {
+    const primary = activeSpeakers[0];
+    const otherGain = dbToLinearAttenuation(primary.otherTurnAttenuationDb ?? -60);
+    const crossfadeMs = Math.max(20, Math.min(200, primary.releaseMs ?? 20));
+    const activeSet = new Set(activeSpeakers.map((s) => s.id));
+    const {pcmGain} = buildTurnPcmGainEnvelope(
+      rendered.length,
+      rendered.sampleRate,
+      rendered.duration,
+      points,
+      activeSet,
+      otherGain,
+      1.0,
+      crossfadeMs,
+    );
+    for (let ch = 0; ch < rendered.numberOfChannels; ch++) {
+      const data = rendered.getChannelData(ch);
+      for (let i = 0; i < data.length; i++) {
+        data[i] *= pcmGain[i];
+      }
+    }
+  }
+
+  return rendered;
+}
+
+/**
+ * Renders the full scene or active speakers strictly at 48 kHz with HRTF spatialization
+ * ready for 24-bit WAV binaural download.
+ */
+export async function renderBinauralMaster48k(
+  sourceBuffer: AudioBuffer,
+  environment: EnvironmentType,
+  cleanup: CleanupSettings,
+  points: AudioPoint3D[],
+  speakers: SpeakerCharacter[],
+  cachedNeuralStreams?: Map<string, Float32Array> | null,
+): Promise<AudioBuffer> {
+  return renderCleanedAudioBuffer(sourceBuffer, environment, cleanup, points, speakers, {
+    targetSampleRate: 48000,
+    cachedNeuralStreams,
+  });
+}
+
+/**
+ * Computes real gain-reduction & peak telemetry comparing original vs processed AudioBuffer.
+ */
+export function computeGainReductionTelemetry(
+  originalBuffer: AudioBuffer | null,
+  cleanedBuffer: AudioBuffer | null,
+  speakers: SpeakerCharacter[],
+): GainReductionTelemetry {
+  const anySolo = speakers.some((s) => s.solo);
+  const activeSpeakers = speakers.filter((s) => (anySolo ? s.solo && !s.muted : !s.muted));
+  const binauralActive = activeSpeakers.some((s) => s.binaural?.enabled);
+  const presenceActivePct = activeSpeakers.reduce(
+    (max, s) => Math.max(max, s.studioPresence ?? 0),
+    0,
+  );
+
+  if (!originalBuffer || !cleanedBuffer) {
+    return {
+      peakReductionDb: 0,
+      turnGateReductionDb: 0,
+      outputPeakDb: -60,
+      binauralActive,
+      presenceActivePct,
+    };
+  }
+
+  const orig = originalBuffer.getChannelData(0);
+  const clean = cleanedBuffer.getChannelData(0);
+  const step = Math.max(1, Math.floor(Math.min(orig.length, clean.length) / 6000));
+
+  let origPeak = 1e-6;
+  let cleanPeak = 1e-6;
+  let origSq = 0;
+  let cleanSq = 0;
+  let count = 0;
+
+  const limit = Math.min(orig.length, clean.length);
+  for (let i = 0; i < limit; i += step) {
+    const o = Math.abs(orig[i]);
+    const c = Math.abs(clean[i]);
+    if (o > origPeak) origPeak = o;
+    if (c > cleanPeak) cleanPeak = c;
+    origSq += o * o;
+    cleanSq += c * c;
+    count++;
+  }
+
+  const origRms = Math.sqrt(origSq / Math.max(1, count)) + 1e-6;
+  const cleanRms = Math.sqrt(cleanSq / Math.max(1, count)) + 1e-6;
+  const peakReductionDb = Number(
+    Math.max(0, Math.min(36, 20 * Math.log10(origPeak / cleanPeak))).toFixed(1),
+  );
+  const turnGateReductionDb = Number(
+    Math.max(0, Math.min(60, 20 * Math.log10(origRms / cleanRms))).toFixed(1),
+  );
+  const outputPeakDb = Number(Math.max(-60, 20 * Math.log10(cleanPeak)).toFixed(1));
+
+  return {
+    peakReductionDb,
+    turnGateReductionDb,
+    outputPeakDb,
+    binauralActive,
+    presenceActivePct,
+  };
 }
 
 /**
  * Renders a single character completely isolated using the exact STFT Wiener + Turn Masking
- * pipeline and that speaker's selectivity, attenuation, and release precision settings.
+ * pipeline and that speaker's selectivity, attenuation, release, Studio Presence, and HRTF settings.
  */
 export async function renderIsolatedSpeakerBuffer(
   sourceBuffer: AudioBuffer,
@@ -1443,6 +2565,10 @@ export async function renderIsolatedSpeakerBuffer(
   cleanup: CleanupSettings,
   points: AudioPoint3D[],
   speakers: SpeakerCharacter[],
+  options?: {
+    targetSampleRate?: number;
+    cachedNeuralStreams?: Map<string, Float32Array> | null;
+  },
 ): Promise<AudioBuffer> {
   const isolatedSpeakers = speakers.map((sp) => ({
     ...sp,
@@ -1455,5 +2581,38 @@ export async function renderIsolatedSpeakerBuffer(
     cleanup,
     points,
     isolatedSpeakers,
+    options,
   );
+}
+
+export const sintetizarPistaPersonaje = renderIsolatedSpeakerBuffer;
+
+/**
+ * Renders separated and turn-masked AudioBuffers for every detected speaker in parallel,
+ * ensuring Multitrack waveforms, Solo playback, and individual WAV downloads strictly use
+ * isolated processed audio instead of the raw mix.
+ */
+export async function renderAllSpeakerIsolatedBuffers(
+  sourceBuffer: AudioBuffer,
+  environment: EnvironmentType,
+  cleanup: CleanupSettings,
+  points: AudioPoint3D[],
+  speakers: SpeakerCharacter[],
+  cachedNeuralStreams?: Map<string, Float32Array> | null,
+): Promise<Map<string, AudioBuffer>> {
+  const entries = await Promise.all(
+    speakers.map(async (sp) => {
+      const buf = await renderIsolatedSpeakerBuffer(
+        sourceBuffer,
+        sp.id,
+        environment,
+        cleanup,
+        points,
+        speakers,
+        {cachedNeuralStreams},
+      );
+      return [sp.id, buf] as const;
+    }),
+  );
+  return new Map(entries);
 }

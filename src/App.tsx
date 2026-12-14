@@ -1,35 +1,39 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   BookOpen,
-  ChevronLeft,
-  ChevronRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Download,
+  Eraser,
   ExternalLink,
   Film,
   FolderUp,
-  Pause,
-  Play,
+  Lasso,
+  MousePointerClick,
+  Orbit,
   Save,
-  Sliders,
   Sparkles,
-  Square,
+  Undo2,
   Upload,
+  UserCheck,
 } from 'lucide-react';
 import {AdminModal} from './components/AdminModal';
+import {EssentialSoundPanel} from './components/EssentialSoundPanel';
 import {ManualModal} from './components/ManualModal';
-import {SpeakersPanel} from './components/SpeakersPanel';
+import {MultitrackTimeline} from './components/MultitrackTimeline';
 import {StemSeparatorView} from './components/StemSeparatorView';
-import {SurgicalTimeline} from './components/SurgicalTimeline';
 import {ToolsSuiteView} from './components/ToolsSuiteView';
 import {VolumetricCloud3D} from './components/VolumetricCloud3D';
 import {WelcomeModal} from './components/WelcomeModal';
 import {
   AudioPoint3D,
+  BinauralPosition,
   CleanupSettings,
   EcosystemConfig,
-  ENVIRONMENT_OPTIONS,
   EnvironmentType,
+  EssentialSoundTarget,
   FPS_OPTIONS,
   FpsOption,
   MonitorMode,
@@ -47,6 +51,8 @@ import {
 } from './utils/api';
 import {
   audioBufferToWavBlob,
+  autoAnalyzeImportedAudio,
+  computeGainReductionTelemetry,
   createDemoMultispeakerBuffer,
   decodeMediaFileToAudioBuffer,
   extractAudioPoints3D,
@@ -57,53 +63,17 @@ import {
   NeuralSlotKey,
   NeuralTelemetrySnapshot,
   probeR2NeuralModels,
+  renderAllSpeakerIsolatedBuffers,
+  renderBinauralMaster48k,
   renderCleanedAudioBuffer,
   renderIsolatedSpeakerBuffer,
+  runNeuralSpeechSeparation,
   SPEAKER_PALETTE,
   subscribeNeuralTelemetry,
   triggerBlobDownload,
 } from './utils/audioDsp';
 import {ManualKind} from './utils/pdfManual';
-import {formatTimecode, stepByFrames} from './utils/timecode';
-
-const INITIAL_SPEAKERS: SpeakerCharacter[] = [
-  {
-    id: 'spk-1',
-    name: 'Hablante 1 (Moderador)',
-    color: SPEAKER_PALETTE[0],
-    muted: false,
-    solo: false,
-    gain: 1.0,
-    vocalSelectivity: 55,
-    otherTurnAttenuationDb: -48,
-    releaseMs: 50,
-    voicePrint: null,
-  },
-  {
-    id: 'spk-2',
-    name: 'Hablante 2 (Invitada)',
-    color: SPEAKER_PALETTE[1],
-    muted: false,
-    solo: false,
-    gain: 1.0,
-    vocalSelectivity: 55,
-    otherTurnAttenuationDb: -48,
-    releaseMs: 50,
-    voicePrint: null,
-  },
-  {
-    id: 'spk-3',
-    name: 'Hablante 3 (Panelista)',
-    color: SPEAKER_PALETTE[2],
-    muted: false,
-    solo: false,
-    gain: 1.0,
-    vocalSelectivity: 55,
-    otherTurnAttenuationDb: -48,
-    releaseMs: 50,
-    voicePrint: null,
-  },
-];
+import {formatTimecode} from './utils/timecode';
 
 export default function App() {
   // User session & Ecosystem links
@@ -119,7 +89,7 @@ export default function App() {
   const logoHoldTimerRef = useRef<number | null>(null);
   const logoClickTimestampsRef = useRef<number[]>([]);
 
-  // Studio Tab & Project Metadata
+  // Studio Tab State
   const [activeTab, setActiveTab] = useState<StudioTab>('vox3d');
   const [projectTitle, setProjectTitle] = useState('Escena');
   const [fps, setFps] = useState<FpsOption>('24');
@@ -138,13 +108,29 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [originalBuffer, setOriginalBuffer] = useState<AudioBuffer | null>(null);
   const [cleanedBuffer, setCleanedBuffer] = useState<AudioBuffer | null>(null);
+  const [speakerBuffers, setSpeakerBuffers] = useState<Map<string, AudioBuffer>>(
+    () => new Map(),
+  );
+  const [importStage, setImportStage] = useState<{
+    step: 0 | 1 | 2 | 3;
+    pct: number;
+    label: string;
+  }>({
+    step: 0,
+    pct: 0,
+    label: 'Sube un video o audio para separar personajes automáticamente',
+  });
   const [abMode, setAbMode] = useState<'limpio' | 'original'>('limpio');
   const [monitorMode, setMonitorMode] = useState<MonitorMode>('audifonos');
+  const [monitorCollapsed, setMonitorCollapsed] = useState(false);
   const [processingDsp, setProcessingDsp] = useState(false);
   const [statusNotice, setStatusNotice] = useState('');
 
-  // Transport State
+  // Transport State (Play/Pause/Loop + Spacebar shortcut)
   const [isPlaying, setIsPlaying] = useState(false);
+  const [loopEnabled, setLoopEnabled] = useState(false);
+  const loopEnabledRef = useRef(false);
+  loopEnabledRef.current = loopEnabled;
   const [currentTime, setCurrentTime] = useState(0);
   const playbackCtxRef = useRef<AudioContext | null>(null);
   const playbackSrcRef = useRef<AudioBufferSourceNode | null>(null);
@@ -152,15 +138,24 @@ export default function App() {
   const playbackOffsetRef = useRef(0);
   const rafTransportRef = useRef(0);
 
-  // Speakers, 3D Points & Undo History
-  const [speakers, setSpeakers] = useState<SpeakerCharacter[]>(INITIAL_SPEAKERS);
+  // Speakers, Essential Sound Inspector & 3D Tooling (auto-generated on import)
+  const [speakers, setSpeakers] = useState<SpeakerCharacter[]>([]);
+  const [essentialTarget, setEssentialTarget] = useState<EssentialSoundTarget>({kind: 'scene'});
   const [points, setPoints] = useState<AudioPoint3D[]>([]);
   const [undoStack, setUndoStack] = useState<AudioPoint3D[][]>([]);
   const [selectedPointIds, setSelectedPointIds] = useState<Set<number>>(new Set());
-  const [selectedSpeakerId, setSelectedSpeakerId] = useState<string | null>(null);
   const [exportingSpeakerId, setExportingSpeakerId] = useState<string | null>(null);
+  const [exportingBinaural, setExportingBinaural] = useState(false);
   const [toolMode, setToolMode] = useState<ToolMode3D>('orbit');
   const [lifetimeSeconds, setLifetimeSeconds] = useState(2.2);
+  const [nodeSizeScale, setNodeSizeScale] = useState(1.0);
+  const [brushRadiusPx, setBrushRadiusPx] = useState(24);
+  const [reassignTarget, setReassignTarget] = useState<string>('');
+  const cachedNeuralStreamsRef = useRef<Map<string, Float32Array> | null>(null);
+  const lastSpeechSepKeyRef = useRef<string>('');
+  const skipNextAutoExtractRef = useRef(false);
+  const skipNextAutoDspKeyRef = useRef<string | null>(null);
+  const importJobIdRef = useRef(0);
 
   // Neural ONNX R2 / Local WASM Engine Telemetry
   const [neuralTelemetry, setNeuralTelemetry] = useState<NeuralTelemetrySnapshot>(() =>
@@ -178,6 +173,13 @@ export default function App() {
     return unsubscribe;
   }, []);
 
+  // Keep reassignTarget valid when speakers list mutates
+  useEffect(() => {
+    if (speakers.length > 0 && !speakers.some((s) => s.id === reassignTarget)) {
+      setReassignTarget(speakers[0].id);
+    }
+  }, [speakers, reassignTarget]);
+
   // Re-extract 3D points whenever originalBuffer or speaker voiceprints change
   const voicePrintSignature = useMemo(
     () =>
@@ -194,14 +196,18 @@ export default function App() {
       setPoints([]);
       return;
     }
+    if (skipNextAutoExtractRef.current) {
+      skipNextAutoExtractRef.current = false;
+      return;
+    }
+    if (speakers.length === 0) return;
+
     let cancelled = false;
-    // Instant sync extraction so 3D stage paints immediately
     const syncExtracted = extractAudioPoints3D(originalBuffer, speakers);
     setPoints(syncExtracted);
     setUndoStack([]);
     setSelectedPointIds(new Set());
 
-    // Upgrade with ONNX Denoise + Silero VAD if available in R2 or loaded locally
     extractAudioPoints3DWithNeural(originalBuffer, speakers).then((neuralPts) => {
       if (!cancelled && neuralPts.length > 0) {
         setPoints(neuralPts);
@@ -214,30 +220,94 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [originalBuffer, voicePrintSignature, neuralAnalysisVersion]);
 
-  const neuralSpeechVersion = `${neuralTelemetry.slots.speech_sep.status}:${neuralTelemetry.slots.speech_sep.fileName || ''}|${neuralTelemetry.slots.denoise.status}:${neuralTelemetry.slots.denoise.fileName || ''}`;
+  const speechSepKey = `${neuralTelemetry.slots.speech_sep.status}:${neuralTelemetry.slots.speech_sep.fileName || ''}`;
+  const neuralSpeechVersion = `${speechSepKey}|${neuralTelemetry.slots.denoise.status}:${neuralTelemetry.slots.denoise.fileName || ''}`;
 
-  // Re-render cleaned Web Audio DSP / Neural buffer (debounced 120ms for smooth slider interaction)
+  // Re-render cleaned Web Audio DSP / Neural / Studio Presence / Binaural HRTF buffer & per-speaker isolated buffers
   useEffect(() => {
     if (!originalBuffer) {
       setCleanedBuffer(null);
+      setSpeakerBuffers(new Map());
       return;
     }
+
+    const speechSepReadyNow =
+      neuralTelemetry.slots.speech_sep.status === 'active' ||
+      neuralTelemetry.slots.speech_sep.status === 'local';
+    if (speechSepKey !== lastSpeechSepKeyRef.current) {
+      lastSpeechSepKeyRef.current = speechSepKey;
+      if (speechSepReadyNow) {
+        cachedNeuralStreamsRef.current = null;
+      }
+    }
+
+    const dspKey = `${environment}|${JSON.stringify(cleanup)}`;
+    if (skipNextAutoDspKeyRef.current === dspKey) {
+      skipNextAutoDspKeyRef.current = null;
+      return;
+    }
+
     let cancelled = false;
     setProcessingDsp(true);
-    const timer = window.setTimeout(() => {
-      renderCleanedAudioBuffer(originalBuffer, environment, cleanup, points, speakers)
-        .then((buf) => {
-          if (!cancelled) setCleanedBuffer(buf);
-        })
-        .finally(() => {
-          if (!cancelled) setProcessingDsp(false);
-        });
-    }, 120);
+    const timer = window.setTimeout(async () => {
+      try {
+        if (
+          speechSepReadyNow &&
+          !cachedNeuralStreamsRef.current &&
+          speakers.length > 0 &&
+          points.length > 0
+        ) {
+          const ch0 = originalBuffer.getChannelData(0);
+          const ch1 =
+            originalBuffer.numberOfChannels > 1 ? originalBuffer.getChannelData(1) : ch0;
+          const mono = new Float32Array(originalBuffer.length);
+          for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
+          const neuralSep = await runNeuralSpeechSeparation(
+            mono,
+            originalBuffer.sampleRate,
+            speakers,
+            points,
+          );
+          if (!cancelled && neuralSep?.usedNeural && neuralSep.streamsBySpeakerId.size > 0) {
+            cachedNeuralStreamsRef.current = neuralSep.streamsBySpeakerId;
+            setStatusNotice(
+              'speech_sep.onnx listo · Pistas actualizadas con separación neuronal MossFormer2 (source_0 / source_1).',
+            );
+          }
+        }
+
+        const [buf, spMap] = await Promise.all([
+          renderCleanedAudioBuffer(originalBuffer, environment, cleanup, points, speakers, {
+            cachedNeuralStreams: cachedNeuralStreamsRef.current,
+          }),
+          renderAllSpeakerIsolatedBuffers(
+            originalBuffer,
+            environment,
+            cleanup,
+            points,
+            speakers,
+            cachedNeuralStreamsRef.current,
+          ),
+        ]);
+        if (!cancelled) {
+          setCleanedBuffer(buf);
+          setSpeakerBuffers(spMap);
+        }
+      } finally {
+        if (!cancelled) setProcessingDsp(false);
+      }
+    }, 90);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [originalBuffer, environment, cleanup, points, speakers, neuralSpeechVersion]);
+
+  const gainTelemetry = useMemo(
+    () => computeGainReductionTelemetry(originalBuffer, cleanedBuffer, speakers),
+    [originalBuffer, cleanedBuffer, speakers],
+  );
 
   // Playback Transport Control
   const stopAudioEngine = useCallback(() => {
@@ -259,8 +329,45 @@ export default function App() {
 
   const startPlaybackFrom = useCallback(
     async (startOffset: number) => {
-      const targetBuf =
-        abMode === 'original' ? originalBuffer : cleanedBuffer || originalBuffer;
+      if (!originalBuffer) return;
+
+      const activeSoloSpeaker = speakers.find((s) => s.solo && !s.muted) || null;
+      const anySoloOrMuted = speakers.some((s) => s.solo || s.muted);
+
+      let targetBuf: AudioBuffer | null = null;
+      if (abMode === 'original') {
+        targetBuf = originalBuffer;
+      } else if (
+        activeSoloSpeaker &&
+        !activeSoloSpeaker.binaural?.enabled &&
+        !processingDsp &&
+        speakerBuffers.get(activeSoloSpeaker.id)
+      ) {
+        targetBuf = speakerBuffers.get(activeSoloSpeaker.id) || null;
+      } else if (anySoloOrMuted && (processingDsp || !cleanedBuffer)) {
+        // Guarantee Solo/Mute playback NEVER falls back to unprocessed originalBuffer
+        targetBuf = activeSoloSpeaker && !activeSoloSpeaker.binaural?.enabled
+          ? await renderIsolatedSpeakerBuffer(
+              originalBuffer,
+              activeSoloSpeaker.id,
+              environment,
+              cleanup,
+              points,
+              speakers,
+              {cachedNeuralStreams: cachedNeuralStreamsRef.current},
+            )
+          : await renderCleanedAudioBuffer(
+              originalBuffer,
+              environment,
+              cleanup,
+              points,
+              speakers,
+              {cachedNeuralStreams: cachedNeuralStreamsRef.current},
+            );
+      } else {
+        targetBuf = cleanedBuffer || originalBuffer;
+      }
+
       if (!targetBuf) return;
 
       stopAudioEngine();
@@ -271,6 +378,7 @@ export default function App() {
       const clampedOffset = Math.max(0, Math.min(targetBuf.duration - 0.05, startOffset));
       const src = ctx.createBufferSource();
       src.buffer = targetBuf;
+      src.loop = loopEnabledRef.current;
 
       // Monitor Check filter chain
       let node: AudioNode = src;
@@ -317,8 +425,7 @@ export default function App() {
       playbackOffsetRef.current = clampedOffset;
 
       src.onended = () => {
-        // Only reset if reached natural end
-        if (playbackSrcRef.current === src) {
+        if (playbackSrcRef.current === src && !loopEnabledRef.current) {
           cancelAnimationFrame(rafTransportRef.current);
           setIsPlaying(false);
           setCurrentTime(0);
@@ -331,7 +438,8 @@ export default function App() {
 
       src.start(0, clampedOffset);
       if (videoRef.current) {
-        videoRef.current.muted = true; // Web Audio handles A/B & Monitor Check
+        videoRef.current.muted = true;
+        videoRef.current.loop = loopEnabledRef.current;
         videoRef.current.currentTime = clampedOffset;
         videoRef.current.play().catch(() => {});
       }
@@ -340,27 +448,40 @@ export default function App() {
       const updateTick = () => {
         if (!playbackCtxRef.current || !playbackSrcRef.current) return;
         const elapsed = playbackCtxRef.current.currentTime - playbackStartCtxTimeRef.current;
-        const t = playbackOffsetRef.current + elapsed;
-        if (t >= targetBuf.duration) {
+        const rawT = playbackOffsetRef.current + elapsed;
+        if (!loopEnabledRef.current && rawT >= targetBuf.duration) {
           stopAudioEngine();
           setCurrentTime(0);
           return;
         }
+        const t = loopEnabledRef.current ? rawT % targetBuf.duration : rawT;
         setCurrentTime(t);
         rafTransportRef.current = requestAnimationFrame(updateTick);
       };
       rafTransportRef.current = requestAnimationFrame(updateTick);
     },
-    [abMode, cleanedBuffer, monitorMode, originalBuffer, stopAudioEngine],
+    [
+      abMode,
+      cleanedBuffer,
+      cleanup,
+      environment,
+      monitorMode,
+      originalBuffer,
+      points,
+      processingDsp,
+      speakerBuffers,
+      speakers,
+      stopAudioEngine,
+    ],
   );
 
-  // Hot-swap audio when A/B mode, Monitor Mode, or newly isolated cleanedBuffer updates while playing
+  // Hot-swap audio when A/B mode, Monitor Mode, Loop, or processed buffers change during playback
   useEffect(() => {
     if (isPlaying) {
       startPlaybackFrom(currentTime);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [abMode, monitorMode, cleanedBuffer]);
+  }, [abMode, monitorMode, loopEnabled, cleanedBuffer, speakerBuffers]);
 
   useEffect(() => {
     return () => {
@@ -378,9 +499,101 @@ export default function App() {
     if (isPlaying) startPlaybackFrom(clamped);
   };
 
-  // Load local video or audio file
+  const handleTogglePlay = useCallback(() => {
+    if (!originalBuffer) return;
+    if (isPlaying) stopAudioEngine();
+    else startPlaybackFrom(currentTime);
+  }, [currentTime, isPlaying, originalBuffer, startPlaybackFrom, stopAudioEngine]);
+
+  // 100% Automatic VAD + SpeechSep + F0/MFCC Diarization + Isolated Track Pre-Render
+  const runAutomaticImportPipeline = useCallback(
+    async (decoded: AudioBuffer, displayLabel: string) => {
+      const jobId = ++importJobIdRef.current;
+      cachedNeuralStreamsRef.current = null;
+      setProcessingDsp(true);
+      setImportStage({
+        step: 1,
+        pct: 28,
+        label: `1. Analizando voces en "${displayLabel}"...`,
+      });
+      setStatusNotice(`Analizando "${displayLabel}": detectando voz (vad.onnx)...`);
+
+      try {
+        const result = await autoAnalyzeImportedAudio(decoded, SPEAKER_PALETTE, (stage) => {
+          if (importJobIdRef.current !== jobId) return;
+          setStatusNotice(stage);
+          if (/separando|speech_sep|wiener|personaje/i.test(stage)) {
+            setImportStage({
+              step: 2,
+              pct: 62,
+              label: '2. Separando personajes...',
+            });
+          }
+        });
+        if (importJobIdRef.current !== jobId) return;
+
+        setImportStage({
+          step: 2,
+          pct: 82,
+          label: '2. Renderizando pistas aisladas (silencio digital en turnos ajenos)...',
+        });
+
+        const [cleaned, isolatedMap] = await Promise.all([
+          renderCleanedAudioBuffer(decoded, environment, cleanup, result.points, result.speakers, {
+            cachedNeuralStreams: result.cachedNeuralStreams,
+          }),
+          renderAllSpeakerIsolatedBuffers(
+            decoded,
+            environment,
+            cleanup,
+            result.points,
+            result.speakers,
+            result.cachedNeuralStreams,
+          ),
+        ]);
+        if (importJobIdRef.current !== jobId) return;
+
+        cachedNeuralStreamsRef.current = result.cachedNeuralStreams;
+        skipNextAutoExtractRef.current = true;
+        skipNextAutoDspKeyRef.current = `${environment}|${JSON.stringify(cleanup)}`;
+        setSpeakers(result.speakers);
+        setPoints(result.points);
+        setCleanedBuffer(cleaned);
+        setSpeakerBuffers(isolatedMap);
+        setAbMode('limpio');
+        setUndoStack([]);
+        setSelectedPointIds(new Set());
+        setEssentialTarget({kind: 'scene'});
+        setOriginalBuffer(decoded);
+        setCurrentTime(0);
+
+        const enginesUsed = [
+          result.usedVadOnnx ? 'vad.onnx' : 'VAD-DSP',
+          result.usedSpeechSepOnnx ? 'speech_sep.onnx' : 'STFT-Wiener',
+          'F0+MFCC',
+        ].join(' · ');
+
+        setImportStage({
+          step: 3,
+          pct: 100,
+          label: `3. Listo · ${result.speakers.length} ${
+            result.speakers.length === 1 ? 'personaje separado' : 'personajes separados'
+          }`,
+        });
+        setStatusNotice(
+          `${result.speakers.length} ${result.speakers.length === 1 ? 'personaje detectado' : 'personajes detectados'} (${enginesUsed}) · Listos para aislar y exportar.`,
+        );
+      } finally {
+        if (importJobIdRef.current === jobId) setProcessingDsp(false);
+      }
+    },
+    [cleanup, environment],
+  );
+
+  // Load local video or audio file -> triggers 100% automatic pipeline immediately
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     stopAudioEngine();
     setStatusNotice(`Decodificando ${file.name}...`);
@@ -396,15 +609,13 @@ export default function App() {
 
       setMediaFileName(file.name);
       setProjectTitle(file.name.replace(/\.[^/.]+$/, ''));
-      setOriginalBuffer(decoded);
-      setCurrentTime(0);
-      setStatusNotice(`Cargado: ${file.name} (${decoded.duration.toFixed(1)}s)`);
+      await runAutomaticImportPipeline(decoded, file.name);
     } catch {
       setStatusNotice('No se pudo decodificar el archivo multimedia. Prueba con WAV, MP3 o MP4.');
     }
   };
 
-  // Load built-in multi-speaker demo scene
+  // Load built-in multi-speaker demo scene -> runs exact same automatic pipeline
   const handleLoadDemoScene = async () => {
     stopAudioEngine();
     const ctx = getAudioContext();
@@ -417,15 +628,13 @@ export default function App() {
     }
     setMediaFileName('Escena_Demo_44kHz.wav');
     setProjectTitle('Escena');
-    setSpeakers(INITIAL_SPEAKERS);
-    setOriginalBuffer(demo);
-    setCurrentTime(0);
-    setStatusNotice('Escena demo de 3 hablantes con artefactos de rodaje cargada.');
+    await runAutomaticImportPipeline(demo, 'Escena Demo');
   };
 
-  // Speaker Management (Unlimited characters)
+  // Speaker Management
   const handleAddSpeaker = () => {
     const idx = speakers.length;
+    const azimuthPresets = [-35, 35, 0, -65, 65, -110, 110];
     const next: SpeakerCharacter = {
       id: `spk-${Date.now()}`,
       name: `Personaje ${idx + 1}`,
@@ -433,28 +642,24 @@ export default function App() {
       muted: false,
       solo: false,
       gain: 1.0,
-      vocalSelectivity: 55,
-      otherTurnAttenuationDb: -48,
-      releaseMs: 50,
+      vocalSelectivity: 68,
+      otherTurnAttenuationDb: -60,
+      releaseMs: 20,
+      studioPresence: 0,
+      binaural: {
+        enabled: false,
+        azimuthDeg: azimuthPresets[idx % azimuthPresets.length],
+        elevationDeg: 0,
+        distanceM: 1.5,
+      },
       voicePrint: null,
     };
     setSpeakers((prev) => [...prev, next]);
+    setEssentialTarget({kind: 'speaker', speakerId: next.id});
   };
 
   const handleRenameSpeaker = (id: string, name: string) => {
     setSpeakers((prev) => prev.map((s) => (s.id === id ? {...s, name} : s)));
-  };
-
-  const handleReorderSpeaker = (id: string, dir: -1 | 1) => {
-    setSpeakers((prev) => {
-      const idx = prev.findIndex((s) => s.id === id);
-      const target = idx + dir;
-      if (idx < 0 || target < 0 || target >= prev.length) return prev;
-      const copy = [...prev];
-      const [item] = copy.splice(idx, 1);
-      copy.splice(target, 0, item);
-      return copy;
-    });
   };
 
   const handleRemoveSpeaker = (id: string) => {
@@ -464,10 +669,13 @@ export default function App() {
     setPoints((prev) =>
       prev.map((p) => (p.speakerId === id ? {...p, speakerId: fallbackId} : p)),
     );
+    if (essentialTarget.kind === 'speaker' && essentialTarget.speakerId === id) {
+      setEssentialTarget({kind: 'scene'});
+    }
   };
 
   const handleSelectSpeakerColor = (speakerId: string) => {
-    setSelectedSpeakerId((prev) => (prev === speakerId ? null : speakerId));
+    setEssentialTarget({kind: 'speaker', speakerId});
     const matching = new Set(
       points.filter((p) => p.speakerId === speakerId && !p.erased).map((p) => p.id),
     );
@@ -477,6 +685,14 @@ export default function App() {
   const handleUpdateVoicePrint = (id: string, vp: VoiceFingerprint) => {
     setSpeakers((prev) => prev.map((s) => (s.id === id ? {...s, voicePrint: vp} : s)));
     setStatusNotice(`Huella vocal F0=${vp.f0} Hz registrada (${vp.source}).`);
+  };
+
+  const handleChangePresence = (id: string, studioPresence: number) => {
+    setSpeakers((prev) => prev.map((s) => (s.id === id ? {...s, studioPresence} : s)));
+  };
+
+  const handleChangeBinaural = (id: string, binaural: BinauralPosition) => {
+    setSpeakers((prev) => prev.map((s) => (s.id === id ? {...s, binaural} : s)));
   };
 
   // Undo & Point Editing (Reassign / Erase)
@@ -493,16 +709,31 @@ export default function App() {
     });
   }, []);
 
+  // Global Keyboard Shortcuts (Ctrl/Cmd+Z for Undo, Spacebar for Play/Pause)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const isTyping =
+        targetEl &&
+        (targetEl.tagName === 'INPUT' ||
+          targetEl.tagName === 'TEXTAREA' ||
+          targetEl.tagName === 'SELECT' ||
+          targetEl.isContentEditable);
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         handleUndo();
+        return;
+      }
+
+      if (e.code === 'Space' && !isTyping && activeTab === 'vox3d' && originalBuffer) {
+        e.preventDefault();
+        handleTogglePlay();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo]);
+  }, [activeTab, handleTogglePlay, handleUndo, originalBuffer]);
 
   const handleErasePoints = (ids: number[]) => {
     if (ids.length === 0) return;
@@ -540,6 +771,12 @@ export default function App() {
       if (cleanup.windPop) activeFilters.push('Viento / Popping');
       if (cleanup.electricalHum) activeFilters.push('Zumbido 50/60 Hz');
       if (cleanup.deReverb) activeFilters.push('De-Reverb');
+      if (speakers.some((s) => (s.studioPresence ?? 0) > 0)) {
+        activeFilters.push('Studio Presence');
+      }
+      if (speakers.some((s) => s.binaural?.enabled)) {
+        activeFilters.push('Binaural HRTF');
+      }
 
       logProjectMetricSilently({
         titulo: projectTitle,
@@ -552,38 +789,100 @@ export default function App() {
         correo_usuario: userSession?.correo || 'invitado@anida.cl',
       });
     },
-    [cleanup, environment, fps, originalBuffer, projectTitle, speakers.length, userSession],
+    [cleanup, environment, fps, originalBuffer, projectTitle, speakers, userSession],
   );
 
-  const handleExportCleanWav = () => {
+  const handleExportCleanWav = async () => {
+    if (!originalBuffer) return;
+    const anyBinaural = speakers.some((s) => s.binaural?.enabled);
+    if (anyBinaural) {
+      await handleExportBinaural24Bit();
+      return;
+    }
     const buf = cleanedBuffer || originalBuffer;
-    if (!buf) return;
-    const blob = audioBufferToWavBlob(buf);
+    const blob = audioBufferToWavBlob(buf, 16);
     triggerBlobDownload(blob, `${projectTitle.replace(/\s+/g, '_')}_Limpio_ANIDA.wav`);
     logMetric('Exportación Limpia WAV 3DX', buf.duration);
-    setStatusNotice('Proyecto limpio exportado en WAV 16-bit y registrado en bitácora.');
+    setStatusNotice('Master limpio exportado en WAV 16-bit y registrado en bitácora.');
   };
+
+  const handleExportBinaural24Bit = async () => {
+    if (!originalBuffer) return;
+    setExportingBinaural(true);
+    setStatusNotice('Renderizando mezcla espacial HRTF en 24-bit / 48 kHz...');
+    try {
+      const spList = speakers.some((s) => s.binaural?.enabled)
+        ? speakers
+        : speakers.map((s) => ({...s, binaural: {...s.binaural, enabled: true}}));
+      const rendered = await renderBinauralMaster48k(
+        originalBuffer,
+        environment,
+        cleanup,
+        points,
+        spList,
+        cachedNeuralStreamsRef.current,
+      );
+      const blob = audioBufferToWavBlob(rendered, 24);
+      triggerBlobDownload(blob, `${projectTitle.replace(/\s+/g, '_')}_Binaural_24bit_48kHz.wav`);
+      logMetric('Exportación Binaural HRTF 24-bit/48kHz', rendered.duration);
+      setStatusNotice('Master Binaural HRTF exportado en WAV 24-bit / 48 kHz.');
+    } finally {
+      setExportingBinaural(false);
+    }
+  };
+
+  const handleToggleSoloSpeaker = useCallback((id: string) => {
+    setAbMode('limpio');
+    setSpeakers((prev) => {
+      const target = prev.find((s) => s.id === id);
+      const nextSolo = !(target?.solo ?? false);
+      return prev.map((s) => ({
+        ...s,
+        solo: s.id === id ? nextSolo : false,
+        muted: s.id === id && nextSolo ? false : s.muted,
+      }));
+    });
+  }, []);
+
+  const handleToggleMuteSpeaker = useCallback((id: string) => {
+    setAbMode('limpio');
+    setSpeakers((prev) =>
+      prev.map((s) => (s.id === id ? {...s, muted: !s.muted} : s)),
+    );
+  }, []);
 
   const handleDownloadSpeakerWav = async (speakerId: string) => {
     if (!originalBuffer) return;
     const sp = speakers.find((s) => s.id === speakerId);
     if (!sp) return;
     setExportingSpeakerId(speakerId);
-    setStatusNotice(`Aislando a ${sp.name} con máscara espectral STFT...`);
+    setStatusNotice(`Exportando pista aislada de ${sp.name}...`);
     try {
-      const isolatedBuf = await renderIsolatedSpeakerBuffer(
-        originalBuffer,
-        speakerId,
-        environment,
-        cleanup,
-        points,
-        speakers,
-      );
-      const blob = audioBufferToWavBlob(isolatedBuf);
+      const bitDepth: 16 | 24 = sp.binaural?.enabled ? 24 : 16;
+      const preRendered =
+        !sp.binaural?.enabled && !processingDsp ? speakerBuffers.get(speakerId) : undefined;
+      const isolatedBuf =
+        preRendered ||
+        (await renderIsolatedSpeakerBuffer(
+          originalBuffer,
+          speakerId,
+          environment,
+          cleanup,
+          points,
+          speakers,
+          {
+            targetSampleRate: sp.binaural?.enabled ? 48000 : undefined,
+            cachedNeuralStreams: cachedNeuralStreamsRef.current,
+          },
+        ));
+      const blob = audioBufferToWavBlob(isolatedBuf, bitDepth);
       const safeName = sp.name.replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '_');
-      triggerBlobDownload(blob, `${projectTitle.replace(/\s+/g, '_')}_${safeName}_Aislado.wav`);
-      logMetric(`Aislamiento WAV (${sp.name})`, isolatedBuf.duration);
-      setStatusNotice(`Pista aislada de ${sp.name} descargada en WAV.`);
+      triggerBlobDownload(
+        blob,
+        `${projectTitle.replace(/\s+/g, '_')}_${safeName}_${bitDepth}bit.wav`,
+      );
+      logMetric(`Aislamiento WAV ${bitDepth}-bit (${sp.name})`, isolatedBuf.duration);
+      setStatusNotice(`Pista aislada de ${sp.name} descargada en WAV (${bitDepth}-bit).`);
     } finally {
       setExportingSpeakerId(null);
     }
@@ -602,6 +901,9 @@ export default function App() {
     setStatusNotice(`Cargando ${file.name} en runtime ONNX WASM...`);
     try {
       const res = await loadLocalOnnxModel(onnxTargetSlot, file);
+      if (res.ok && onnxTargetSlot === 'speech_sep') {
+        cachedNeuralStreamsRef.current = null;
+      }
       setStatusNotice(res.message);
       if (res.ok) setOnnxLoaderOpen(false);
     } finally {
@@ -648,7 +950,7 @@ export default function App() {
       )}
 
       {/* Top Navigation Bar (Strict 3-Zone Contract with Contextual Hover Tooltips) */}
-      <header className="relative z-30 border-b border-white/[0.08] bg-[#0c0f12] px-6 py-3.5 flex items-center justify-between gap-8">
+      <header className="relative z-30 border-b border-white/[0.08] bg-[#0c0f12] px-6 py-3 flex items-center justify-between gap-6">
         {/* Zone 1: Brand Wordmark with Hidden Triple-Click / 3s-Hold Admin Access */}
         <button
           type="button"
@@ -663,18 +965,18 @@ export default function App() {
           ANIDA <span className="text-[#c8a642]">VOX 3DX</span>
         </button>
 
-        {/* Zone 2: Clean Single-Line Nav Links + Dynamic Ecosystem Links with Floating Explanations */}
+        {/* Zone 2: Clean Single-Line Nav Links + Dynamic Ecosystem Links */}
         <nav className="flex items-center gap-6 text-sm font-medium text-[#9aa6b4]">
           {[
             {
               id: 'vox3d' as StudioTab,
               label: 'Laboratorio 3DX',
-              tip: 'Limpieza quirúrgica de voces en 3D, diarización y aislamiento por hablante.',
+              tip: 'Estudio multipista con Bóveda 3DX, Sonido Esencial, Resíntesis Vocal y Mezcla Binaural HRTF.',
             },
             {
               id: 'stems' as StudioTab,
               label: 'Separador Musical',
-              tip: 'Descomposición espacial en 4 stems: voz principal, percusión, bajo e instrumental.',
+              tip: 'Descomposición neuronal UVR-MDX-NET en 4 stems con espacialización binaural 24-bit.',
             },
             {
               id: 'herramientas' as StudioTab,
@@ -752,20 +1054,13 @@ export default function App() {
         </div>
       </header>
 
-      {/* Studio Transport & Multi-FPS Toolbar */}
-      <div className="border-b border-white/[0.08] bg-[#151a20] px-6 py-3 flex flex-wrap items-center justify-between gap-4">
+      {/* Paso 1: Subir Video o Audio + Barra de Progreso + Timecode y Exportación */}
+      <div className="border-b border-white/[0.08] bg-[#13181e] px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+        {/* Left: Primary Upload CTA, Demo & 3-Stage Auto-Separation Progress */}
         <div className="flex flex-wrap items-center gap-3">
-          <input
-            type="text"
-            value={projectTitle}
-            onChange={(e) => setProjectTitle(e.target.value)}
-            aria-label="Título de la escena"
-            className="bg-[#0c0f12] border border-white/10 rounded-lg px-3 py-1.5 text-sm font-semibold text-[#e8ecf1] w-52 focus:outline-none focus:border-[#c8a642]"
-          />
-
-          <label className="px-3 py-1.5 rounded-lg bg-[#0c0f12] hover:bg-[#1c232b] border border-white/15 text-xs font-medium text-[#cfd8e3] flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0">
-            <FolderUp className="w-4 h-4 text-[#c8a642]" />
-            <span>Cargar Video / Audio</span>
+          <label className="px-4 py-2 rounded-lg bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 shadow-sm">
+            <FolderUp className="w-4 h-4" />
+            <span>Subir Video o Audio</span>
             <input
               type="file"
               accept=".mp4,.mov,.webm,.mkv,.wav,.mp3,.m4a,video/*,audio/*"
@@ -777,16 +1072,75 @@ export default function App() {
           <button
             type="button"
             onClick={handleLoadDemoScene}
-            className="px-3 py-1.5 rounded-lg bg-[#0c0f12] hover:bg-[#1c232b] border border-[#c8a642]/40 text-xs font-medium text-[#f5dfa0] flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+            className="px-3 py-2 rounded-lg bg-[#0c0f12] hover:bg-[#1c232b] border border-[#c8a642]/40 text-xs font-medium text-[#f5dfa0] flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
           >
             <Sparkles className="w-3.5 h-3.5 text-[#c8a642]" />
-            <span>Cargar Escena Demo</span>
+            <span>Escena Demo</span>
           </button>
+
+          <input
+            type="text"
+            value={projectTitle}
+            onChange={(e) => setProjectTitle(e.target.value)}
+            aria-label="Título de la escena"
+            className="bg-[#0c0f12] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#e8ecf1] w-32 focus:outline-none focus:border-[#c8a642]"
+          />
+
+          {/* 3-Stage Progress Bar: Analizando voces → Separando personajes → Listo */}
+          <div className="flex flex-col gap-1 min-w-[270px] sm:min-w-[320px] pl-2 border-l border-white/10">
+            <div className="flex items-center justify-between text-[11px] gap-2">
+              <div className="flex items-center gap-2 font-medium">
+                <span
+                  className={
+                    importStage.step >= 1
+                      ? importStage.step === 1
+                        ? 'text-[#f5dfa0]'
+                        : 'text-emerald-300'
+                      : 'text-[#7c8795]'
+                  }
+                >
+                  Analizando voces
+                </span>
+                <span className="text-[#4a5564]">→</span>
+                <span
+                  className={
+                    importStage.step >= 2
+                      ? importStage.step === 2
+                        ? 'text-[#f5dfa0]'
+                        : 'text-emerald-300'
+                      : 'text-[#7c8795]'
+                  }
+                >
+                  Separando personajes
+                </span>
+                <span className="text-[#4a5564]">→</span>
+                <span
+                  className={`inline-flex items-center gap-1 ${
+                    importStage.step === 3 ? 'text-emerald-300 font-semibold' : 'text-[#7c8795]'
+                  }`}
+                >
+                  {importStage.step === 3 && <CheckCircle2 className="w-3 h-3 text-emerald-400" />}
+                  <span>Listo</span>
+                </span>
+              </div>
+              <span className="font-mono text-[10px] text-[#9aa6b4] tabular-nums">
+                {importStage.pct}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[#0c0f12] overflow-hidden border border-white/[0.06]">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  importStage.step === 3 ? 'bg-emerald-400' : 'bg-[#c8a642]'
+                }`}
+                style={{width: `${importStage.pct}%`}}
+              />
+            </div>
+          </div>
         </div>
 
-        {/* Multi-FPS & Timecode Transport */}
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1.5 bg-[#0c0f12] border border-white/10 rounded-lg px-2.5 py-1">
+        {/* Right: Multi-FPS, Timecode, Session & Master Export */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 bg-[#0c0f12] border border-white/10 rounded-lg px-2 py-1">
             <span className="text-[11px] text-[#8f9baa]">FPS</span>
             <select
               value={fps}
@@ -796,92 +1150,45 @@ export default function App() {
             >
               {FPS_OPTIONS.map((f) => (
                 <option key={f} value={f} className="bg-[#151a20] text-[#e8ecf1]">
-                  {f} fps
+                  {f}
                 </option>
               ))}
             </select>
           </div>
 
-          <div className="font-mono text-base font-semibold text-[#e8ecf1] bg-[#0c0f12] border border-white/10 rounded-lg px-3 py-1 tabular-nums tracking-wider">
+          <div className="font-mono text-sm font-semibold text-[#e8ecf1] bg-[#0c0f12] border border-white/10 rounded-lg px-2.5 py-1 tabular-nums tracking-wider">
             {formatTimecode(currentTime, fps)}
           </div>
 
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              disabled={!originalBuffer}
-              onClick={() => handleSeek(stepByFrames(currentTime, -1, fps))}
-              title="Retroceder 1 cuadro"
-              className="p-2 rounded-lg bg-[#0c0f12] border border-white/10 text-[#cfd8e3] hover:text-white disabled:opacity-35 cursor-pointer"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              disabled={!originalBuffer}
-              onClick={() =>
-                isPlaying ? stopAudioEngine() : startPlaybackFrom(currentTime)
-              }
-              className="px-3.5 py-2 rounded-lg bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] font-semibold text-xs flex items-center gap-1.5 disabled:opacity-35 cursor-pointer"
-            >
-              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-              <span>{isPlaying ? 'Pausa' : 'Reproducir'}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!originalBuffer}
-              onClick={() => {
-                stopAudioEngine();
-                handleSeek(0);
-              }}
-              title="Detener"
-              className="p-2 rounded-lg bg-[#0c0f12] border border-white/10 text-[#cfd8e3] hover:text-white disabled:opacity-35 cursor-pointer"
-            >
-              <Square className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              disabled={!originalBuffer}
-              onClick={() => handleSeek(stepByFrames(currentTime, 1, fps))}
-              title="Avanzar 1 cuadro"
-              className="p-2 rounded-lg bg-[#0c0f12] border border-white/10 text-[#cfd8e3] hover:text-white disabled:opacity-35 cursor-pointer"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={handleSaveSession}
+            className="px-2.5 py-1.5 rounded-lg bg-[#0c0f12] hover:bg-[#1e252e] border border-white/10 text-xs font-medium text-[#cfd8e3] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <Save className="w-3.5 h-3.5 text-[#c8a642]" />
+            <span>Guardar</span>
+          </button>
 
-          {/* Comparador A/B */}
-          <div className="flex items-center p-0.5 rounded-lg bg-[#0c0f12] border border-white/10">
-            <button
-              type="button"
-              onClick={() => setAbMode('original')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors ${
-                abMode === 'original'
-                  ? 'bg-white/15 text-white'
-                  : 'text-[#8f9baa] hover:text-white'
-              }`}
-            >
-              A · Original
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbMode('limpio')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors ${
-                abMode === 'limpio'
-                  ? 'bg-[#c8a642] text-[#0c0f12] font-semibold'
-                  : 'text-[#8f9baa] hover:text-white'
-              }`}
-            >
-              B · Limpio
-            </button>
-          </div>
+          <button
+            type="button"
+            disabled={!originalBuffer || exportingBinaural}
+            onClick={handleExportCleanWav}
+            className="px-3 py-1.5 rounded-lg bg-[#1c232b] hover:bg-[#252e39] border border-[#c8a642]/55 text-[#f5dfa0] text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5 text-[#c8a642]" />
+            <span>
+              {gainTelemetry.binauralActive
+                ? 'Exportar Binaural (24-bit)'
+                : 'Exportar Master (.WAV)'}
+            </span>
+          </button>
         </div>
       </div>
 
-      {/* Main Content Area */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto p-6 space-y-5">
-        {/* Contextual User, ONNX Neural Telemetry & Export Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-[#8f9baa]">
+      {/* Main DAW Workspace */}
+      <main className="flex-1 max-w-[1600px] w-full mx-auto px-5 py-4 space-y-3.5">
+        {/* Contextual User, Clean Inline ONNX Telemetry & Local .onnx Loader */}
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[#8f9baa]">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[#e8ecf1] font-medium">
               {userSession ? userSession.nombre_completo : 'Invitado'}
@@ -899,56 +1206,59 @@ export default function App() {
               </>
             )}
             <span aria-hidden="true">·</span>
-            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#cfd8e3]">
+            <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-[#9aa6b4]">
               <Cpu className="w-3.5 h-3.5 text-[#c8a642]" />
-              <span>ONNX WASM:</span>
-              {(['speech_sep', 'denoise', 'vad', 'music_sep'] as NeuralSlotKey[]).map((key) => {
+              {(['speech_sep', 'denoise', 'vad', 'music_sep'] as NeuralSlotKey[]).map((key, i) => {
                 const slot = neuralTelemetry.slots[key];
                 const isNeural = slot.status === 'active' || slot.status === 'local';
                 const isLoading = slot.status === 'loading';
+                const pct = slot.progressPct;
                 return (
-                  <span
-                    key={key}
-                    title={`${slot.modelName} (${slot.r2Url}) — ${slot.detail}`}
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] ${
-                      slot.status === 'local'
-                        ? 'border-sky-400/40 bg-sky-400/10 text-sky-300'
-                        : isNeural
-                          ? 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300'
-                          : isLoading
-                            ? 'border-[#c8a642]/40 bg-[#c8a642]/10 text-[#f5dfa0]'
-                            : 'border-white/10 bg-white/[0.03] text-[#8f9baa]'
-                    }`}
-                  >
+                  <React.Fragment key={key}>
+                    {i > 0 && <span className="text-[#4a5564]">·</span>}
                     <span
-                      className={`w-1.5 h-1.5 rounded-full ${
+                      title={`${slot.modelName} (${slot.r2Url}) — ${slot.detail}`}
+                      className={`inline-flex items-center gap-1.5 tabular-nums ${
                         slot.status === 'local'
-                          ? 'bg-sky-400'
+                          ? 'text-sky-300'
                           : isNeural
-                            ? 'bg-emerald-400'
+                            ? 'text-emerald-300'
                             : isLoading
-                              ? 'bg-[#c8a642]'
-                              : 'bg-[#5c6672]'
+                              ? 'text-[#f5dfa0]'
+                              : 'text-[#8f9baa]'
                       }`}
-                    />
-                    <span>{slot.label}</span>
-                    <span className="opacity-70">
-                      {slot.status === 'local'
-                        ? 'Local'
-                        : isNeural
-                          ? 'R2'
-                          : isLoading
-                            ? '...'
-                            : 'DSP'}
+                    >
+                      <span>
+                        {slot.label}:{' '}
+                        {slot.status === 'local'
+                          ? 'Local'
+                          : isNeural
+                            ? 'R2'
+                            : isLoading
+                              ? pct !== undefined
+                                ? `${pct}%`
+                                : slot.loadedMb
+                                  ? `${slot.loadedMb}MB`
+                                  : '...'
+                              : 'DSP'}
+                      </span>
+                      {isLoading && (
+                        <span className="inline-block w-12 h-1.5 rounded-full bg-[#0c0f12] border border-white/10 overflow-hidden">
+                          <span
+                            className="block h-full bg-[#c8a642] transition-all duration-150"
+                            style={{width: `${pct !== undefined ? Math.max(8, pct) : 45}%`}}
+                          />
+                        </span>
+                      )}
                     </span>
-                  </span>
+                  </React.Fragment>
                 );
               })}
             </span>
             {processingDsp && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="text-[#c8a642]">Procesando DSP...</span>
+                <span className="text-[#c8a642]">Actualizando pistas aisladas...</span>
               </>
             )}
             {statusNotice && !processingDsp && (
@@ -963,7 +1273,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setOnnxLoaderOpen((prev) => !prev)}
-              className="px-3 py-1.5 rounded-lg bg-[#151a20] hover:bg-[#1e252e] border border-white/10 text-xs font-medium text-[#cfd8e3] flex items-center gap-1.5 cursor-pointer"
+              className="px-2.5 py-1 rounded-lg bg-[#151a20] hover:bg-[#1e252e] border border-white/10 text-[11px] font-medium text-[#cfd8e3] flex items-center gap-1.5 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5 text-[#c8a642]" />
               <span>Cargar Modelo ONNX Local</span>
@@ -1014,243 +1324,324 @@ export default function App() {
                 </label>
               </div>
             )}
-
-            <button
-              type="button"
-              onClick={handleSaveSession}
-              className="px-3 py-1.5 rounded-lg bg-[#151a20] hover:bg-[#1e252e] border border-white/10 text-xs font-medium text-[#cfd8e3] flex items-center gap-1.5 cursor-pointer"
-            >
-              <Save className="w-3.5 h-3.5 text-[#c8a642]" />
-              <span>Guardar Sesión</span>
-            </button>
-            <button
-              type="button"
-              disabled={!originalBuffer}
-              onClick={handleExportCleanWav}
-              className="px-3.5 py-1.5 rounded-lg bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Exportar Limpio (.WAV)</span>
-            </button>
           </div>
         </div>
 
-        {/* TAB 1: LABORATORIO VOLUMÉTRICO 3DX */}
+        {/* TAB 1: ADOBE-STYLE 3-ZONE DAW WORKSPACE */}
         {activeTab === 'vox3d' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Left Sidebar Controls (4 cols) */}
-            <div className="lg:col-span-4 space-y-4">
-              {/* Video / Waveform Reference Monitor */}
-              <div className="rounded-xl bg-[#151a20] border border-white/[0.08] p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-[#e8ecf1] flex items-center gap-2">
-                    <Film className="w-4 h-4 text-[#c8a642]" />
-                    <span>Monitor Sincronizado ({fps} fps)</span>
-                  </h2>
-                  <span className="font-mono text-xs text-[#8f9baa] tabular-nums">
-                    {duration > 0 ? `${duration.toFixed(1)}s` : 'Sin medio'}
-                  </span>
-                </div>
-
-                {videoUrl ? (
-                  <video
-                    ref={videoRef}
-                    src={videoUrl}
-                    playsInline
-                    className="w-full aspect-video rounded-lg bg-black object-contain border border-white/10"
-                  />
-                ) : (
-                  <div className="w-full aspect-video rounded-lg bg-[#0c0f12] border border-white/[0.06] flex flex-col items-center justify-center p-4 text-center">
-                    <p className="text-xs text-[#8f9baa]">
-                      {originalBuffer
-                        ? 'Modo Audio / Escena Demo activo. El visor 3D y código de tiempo operan sincronizados.'
-                        : 'Carga un archivo .mp4, .mov, .webm, .wav o inicia la Escena Debate Demo.'}
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              {/* Environment Selector & 5 Surgical Artifact Toggles */}
-              <div className="rounded-xl bg-[#151a20] border border-white/[0.08] p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-[#e8ecf1] flex items-center gap-2">
-                    <Sliders className="w-4 h-4 text-[#c8a642]" />
-                    <span>Limpieza de Artefactos de Rodaje</span>
-                  </h2>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="env-select"
-                    className="block text-xs text-[#8f9baa] mb-1"
-                  >
-                    Ambiente Acústico de Grabación
-                  </label>
-                  <select
-                    id="env-select"
-                    value={environment}
-                    onChange={(e) => setEnvironment(e.target.value as EnvironmentType)}
-                    className="w-full rounded-lg bg-[#0c0f12] border border-white/12 px-3 py-2 text-xs text-[#e8ecf1] focus:outline-none focus:border-[#c8a642]"
-                  >
-                    {ENVIRONMENT_OPTIONS.map((env) => (
-                      <option key={env} value={env}>
-                        {env}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-2 pt-1">
-                  {[
-                    {
-                      key: 'boomThump' as const,
-                      label: 'Golpes de Micrófono / Boom',
-                      hint: 'Corte quirúrgico de transientes < 120 Hz',
-                    },
-                    {
-                      key: 'lavalierRustle' as const,
-                      label: 'Roce de Ropa / Lavalier',
-                      hint: 'Atenuación adaptativa de fricción 2–8 kHz',
-                    },
-                    {
-                      key: 'windPop' as const,
-                      label: 'Viento / Popping',
-                      hint: 'Pasa-altos 95 Hz + suavizado de explosivas',
-                    },
-                    {
-                      key: 'electricalHum' as const,
-                      label: 'Zumbido Eléctrico / Aire Acond.',
-                      hint: 'Notch 50 Hz (Chile/Europa) y 60 Hz',
-                    },
-                    {
-                      key: 'deReverb' as const,
-                      label: 'Cola de Reverberación (De-Reverb)',
-                      hint: 'Expansión descendente de reflexiones tardías',
-                    },
-                  ].map((item) => {
-                    const active = cleanup[item.key];
-                    return (
-                      <button
-                        key={item.key}
-                        type="button"
-                        onClick={() =>
-                          setCleanup((prev) => ({...prev, [item.key]: !prev[item.key]}))
-                        }
-                        className={`w-full rounded-lg p-2.5 border text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#1a2028] border-[#c8a642]/50'
-                            : 'bg-[#0c0f12] border-white/[0.06] hover:border-white/15'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium text-[#e8ecf1]">
-                            {item.label}
-                          </div>
-                          <div className="text-[11px] text-[#7c8795] truncate">
-                            {item.hint}
-                          </div>
-                        </div>
-                        <span
-                          className={`px-2 py-0.5 rounded font-mono text-[10px] font-semibold shrink-0 ${
+          <div className="space-y-2.5">
+            {/* ZONES 1 & 2: Protagonist 3DX Vault (>=75% central area) + Right Lateral "Sonido Esencial" Inspector */}
+            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_310px] xl:grid-cols-[minmax(0,1fr)_340px] gap-4 items-stretch">
+              {/* Upper-Center Zone: Compact Floating 4-Tool Bar + Full-Scale 3DX Volumetric Viewport */}
+              <div className="min-w-0 flex flex-col gap-2.5 h-full">
+                {/* Compact Floating Toolbar above 3DX Viewport */}
+                <div className="rounded-xl bg-[#151a20] border border-white/[0.08] px-3 py-2 flex flex-wrap items-center justify-between gap-2.5">
+                  {/* 4 Spatial Editing Tools */}
+                  <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0c0f12] border border-white/[0.06]">
+                    {[
+                      {id: 'orbit' as ToolMode3D, label: 'Cursor · Órbita', icon: Orbit},
+                      {id: 'click' as ToolMode3D, label: 'Clic', icon: MousePointerClick},
+                      {id: 'lasso' as ToolMode3D, label: 'Lazo', icon: Lasso},
+                      {id: 'eraser' as ToolMode3D, label: 'Borrador', icon: Eraser},
+                    ].map((t) => {
+                      const Icon = t.icon;
+                      const active = toolMode === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setToolMode(t.id)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                             active
-                              ? 'bg-[#c8a642] text-[#0c0f12]'
-                              : 'bg-white/5 text-[#7c8795]'
+                              ? 'bg-[#c8a642] text-[#0c0f12] font-semibold'
+                              : 'text-[#9aa6b4] hover:text-white hover:bg-white/5'
                           }`}
                         >
-                          {active ? 'ON' : 'OFF'}
+                          <Icon className="w-3.5 h-3.5" />
+                          <span>{t.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Compact Estela / Nodo / Radio Sliders */}
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#9aa6b4]">
+                    <label className="flex items-center gap-1.5">
+                      <span>Estela</span>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={5.0}
+                        step={0.1}
+                        value={lifetimeSeconds}
+                        onChange={(e) => setLifetimeSeconds(Number(e.target.value))}
+                        className="w-14 accent-[#c8a642] cursor-pointer"
+                      />
+                      <span className="font-mono text-[#e8ecf1] w-7 tabular-nums">
+                        {lifetimeSeconds.toFixed(1)}s
+                      </span>
+                    </label>
+                    <label className="flex items-center gap-1.5">
+                      <span>Nodo</span>
+                      <input
+                        type="range"
+                        min={0.3}
+                        max={2.4}
+                        step={0.1}
+                        value={nodeSizeScale}
+                        onChange={(e) => setNodeSizeScale(Number(e.target.value))}
+                        className="w-14 accent-[#c8a642] cursor-pointer"
+                      />
+                      <span className="font-mono text-[#e8ecf1] w-7 tabular-nums">
+                        {nodeSizeScale.toFixed(1)}x
+                      </span>
+                    </label>
+                    <label className="flex items-center gap-1.5">
+                      <span>Radio</span>
+                      <input
+                        type="range"
+                        min={6}
+                        max={64}
+                        step={2}
+                        value={brushRadiusPx}
+                        onChange={(e) => setBrushRadiusPx(Number(e.target.value))}
+                        className="w-14 accent-[#c8a642] cursor-pointer"
+                      />
+                      <span className="font-mono text-[#e8ecf1] w-8 tabular-nums">
+                        {brushRadiusPx}px
+                      </span>
+                    </label>
+                  </div>
+
+                  {/* Reassign Selected Points to Speaker + Undo */}
+                  <div className="flex items-center gap-1.5">
+                    {selectedPointIds.size > 0 && speakers.length > 0 && (
+                      <>
+                        <select
+                          value={reassignTarget}
+                          onChange={(e) => setReassignTarget(e.target.value)}
+                          aria-label="Reasignar selección a personaje"
+                          className="bg-[#0c0f12] border border-white/15 rounded-md px-2 py-1 text-xs text-[#e8ecf1] focus:outline-none focus:border-[#c8a642] max-w-[140px]"
+                        >
+                          {speakers.map((sp) => (
+                            <option key={sp.id} value={sp.id}>
+                              {sp.name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => handleReassignPoints(reassignTarget)}
+                          className="px-2.5 py-1 rounded-md bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] font-semibold text-xs flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <UserCheck className="w-3.5 h-3.5" />
+                          <span>Reasignar ({selectedPointIds.size})</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleUndo}
+                      disabled={undoStack.length === 0}
+                      title="Deshacer último cambio (Ctrl+Z)"
+                      className="px-2.5 py-1 rounded-md bg-[#0c0f12] border border-white/10 text-xs text-[#cfd8e3] hover:text-white disabled:opacity-35 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                      <span>Deshacer</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Protagonist 3DX Volumetric Viewport with Compact Collapsible Floating Monitor (Top-Left, <=280px) */}
+                <div className="relative w-full flex-1 min-h-[380px] flex flex-col">
+                  <VolumetricCloud3D
+                    points={points}
+                    speakers={speakers}
+                    currentTime={currentTime}
+                    isPlaying={isPlaying}
+                    lifetimeSeconds={lifetimeSeconds}
+                    onLifetimeChange={setLifetimeSeconds}
+                    toolMode={toolMode}
+                    onToolModeChange={setToolMode}
+                    selectedPointIds={selectedPointIds}
+                    onSelectPoints={setSelectedPointIds}
+                    onErasePoints={handleErasePoints}
+                    onReassignPoints={handleReassignPoints}
+                    onUndo={handleUndo}
+                    canUndo={undoStack.length > 0}
+                    onSeekTime={handleSeek}
+                    nodeSizeScale={nodeSizeScale}
+                    brushRadiusPx={brushRadiusPx}
+                    hideBottomDock
+                  />
+
+                  {/* Compact Collapsible Floating Monitor de Escena (Max 280px) */}
+                  <div className="absolute top-3 left-3 z-20 w-[264px] max-w-[280px] rounded-xl bg-[#11151b]/95 border border-white/15 shadow-2xl overflow-hidden">
+                    <div className="px-2.5 py-1.5 flex items-center justify-between gap-1.5 border-b border-white/[0.08] bg-[#151a20]/90">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Film className="w-3.5 h-3.5 text-[#c8a642] shrink-0" />
+                        <span className="text-[11px] font-semibold text-[#e8ecf1] truncate">
+                          Monitor ({fps} fps)
                         </span>
-                      </button>
-                    );
-                  })}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="font-mono text-[10px] text-[#8f9baa] tabular-nums">
+                          {duration > 0 ? `${duration.toFixed(1)}s` : 'Vacío'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setMonitorCollapsed((prev) => !prev)}
+                          title={monitorCollapsed ? 'Expandir Monitor de Escena' : 'Colapsar Monitor de Escena'}
+                          aria-label={monitorCollapsed ? 'Expandir Monitor de Escena' : 'Colapsar Monitor de Escena'}
+                          className="p-0.5 rounded hover:bg-white/10 text-[#9aa6b4] hover:text-white cursor-pointer"
+                        >
+                          {monitorCollapsed ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className={monitorCollapsed ? 'hidden' : 'p-2 space-y-2'}>
+                      {videoUrl ? (
+                        <video
+                          ref={videoRef}
+                          src={videoUrl}
+                          playsInline
+                          className="w-full h-[132px] rounded-lg bg-black object-contain border border-white/10"
+                        />
+                      ) : (
+                        <div className="w-full h-[94px] rounded-lg bg-[#0c0f12] border border-white/[0.06] flex flex-col items-center justify-center p-2.5 text-center gap-1.5">
+                          <p className="text-[10px] text-[#9aa6b4] leading-snug">
+                            {originalBuffer
+                              ? 'Audio y timecode sincronizados con Bóveda 3DX.'
+                              : 'Sube video/audio o prueba la Escena Demo.'}
+                          </p>
+                          {!originalBuffer && (
+                            <button
+                              type="button"
+                              onClick={handleLoadDemoScene}
+                              className="px-2.5 py-1 rounded-md bg-[#c8a642] hover:bg-[#d8b753] text-[#0c0f12] text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            >
+                              <Sparkles className="w-3 h-3" />
+                              <span>Escena Demo</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-1 text-[10px] text-[#7c8795] border-t border-white/[0.06] pt-1.5">
+                        {(['audifonos', 'celular', 'televisor', 'mono'] as MonitorMode[]).map(
+                          (m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => setMonitorMode(m)}
+                              className={`px-1.5 py-0.5 rounded capitalize cursor-pointer whitespace-nowrap ${
+                                monitorMode === m
+                                  ? 'bg-[#c8a642]/20 text-[#f5dfa0] border border-[#c8a642]/45'
+                                  : 'text-[#8f9baa] hover:text-white'
+                              }`}
+                            >
+                              {m === 'audifonos' ? 'Audíf.' : m === 'celular' ? 'Cel.' : m}
+                            </button>
+                          ),
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              {/* Unlimited Characters, Isolation & Precision DSP Sliders */}
-              <SpeakersPanel
-                speakers={speakers}
-                activeBuffer={originalBuffer}
-                currentTime={currentTime}
-                selectedSpeakerId={selectedSpeakerId}
-                exportingSpeakerId={exportingSpeakerId}
-                onAddSpeaker={handleAddSpeaker}
-                onRenameSpeaker={handleRenameSpeaker}
-                onReorderSpeaker={handleReorderSpeaker}
-                onRemoveSpeaker={handleRemoveSpeaker}
-                onToggleMute={(id) =>
-                  setSpeakers((prev) =>
-                    prev.map((s) => (s.id === id ? {...s, muted: !s.muted} : s)),
-                  )
-                }
-                onToggleSolo={(id) =>
-                  setSpeakers((prev) => {
-                    const target = prev.find((s) => s.id === id);
-                    const nextSolo = !(target?.solo ?? false);
-                    return prev.map((s) => ({
-                      ...s,
-                      solo: s.id === id ? nextSolo : false,
-                      muted: s.id === id && nextSolo ? false : s.muted,
-                    }));
-                  })
-                }
-                onChangeGain={(id, gain) =>
-                  setSpeakers((prev) =>
-                    prev.map((s) => (s.id === id ? {...s, gain} : s)),
-                  )
-                }
-                onChangeSelectivity={(id, vocalSelectivity) =>
-                  setSpeakers((prev) =>
-                    prev.map((s) => (s.id === id ? {...s, vocalSelectivity} : s)),
-                  )
-                }
-                onChangeAttenuationDb={(id, otherTurnAttenuationDb) =>
-                  setSpeakers((prev) =>
-                    prev.map((s) => (s.id === id ? {...s, otherTurnAttenuationDb} : s)),
-                  )
-                }
-                onChangeReleaseMs={(id, releaseMs) =>
-                  setSpeakers((prev) =>
-                    prev.map((s) => (s.id === id ? {...s, releaseMs} : s)),
-                  )
-                }
-                onSelectSpeakerColor={handleSelectSpeakerColor}
-                onUpdateVoicePrint={handleUpdateVoicePrint}
-                onDownloadSpeakerWav={handleDownloadSpeakerWav}
-              />
-            </div>
-
-            {/* Right Main 3D Stage & Surgical Millisecond/Frame Timeline (8 cols) */}
-            <div className="lg:col-span-8 space-y-4">
-              <div className="h-[540px]">
-                <VolumetricCloud3D
-                  points={points}
+              {/* Right Lateral Zone: Contextual "Sonido Esencial" Inspector */}
+              <div className="min-w-0">
+                <EssentialSoundPanel
+                  target={essentialTarget}
+                  onChangeTarget={setEssentialTarget}
                   speakers={speakers}
+                  activeBuffer={originalBuffer}
+                  cleanedBuffer={cleanedBuffer}
                   currentTime={currentTime}
-                  isPlaying={isPlaying}
-                  lifetimeSeconds={lifetimeSeconds}
-                  onLifetimeChange={setLifetimeSeconds}
-                  toolMode={toolMode}
-                  onToolModeChange={setToolMode}
-                  selectedPointIds={selectedPointIds}
-                  onSelectPoints={setSelectedPointIds}
-                  onErasePoints={handleErasePoints}
-                  onReassignPoints={handleReassignPoints}
-                  onUndo={handleUndo}
-                  canUndo={undoStack.length > 0}
-                  onSeekTime={handleSeek}
+                  environment={environment}
+                  onChangeEnvironment={setEnvironment}
+                  cleanup={cleanup}
+                  onToggleCleanup={(key) =>
+                    setCleanup((prev) => ({...prev, [key]: !prev[key]}))
+                  }
+                  gainTelemetry={gainTelemetry}
+                  exportingSpeakerId={exportingSpeakerId}
+                  exportingBinaural={exportingBinaural}
+                  onAddSpeaker={handleAddSpeaker}
+                  onRenameSpeaker={handleRenameSpeaker}
+                  onRemoveSpeaker={handleRemoveSpeaker}
+                  onToggleMute={handleToggleMuteSpeaker}
+                  onToggleSolo={handleToggleSoloSpeaker}
+                  onChangeGain={(id, gain) =>
+                    setSpeakers((prev) =>
+                      prev.map((s) => (s.id === id ? {...s, gain} : s)),
+                    )
+                  }
+                  onChangeSelectivity={(id, vocalSelectivity) =>
+                    setSpeakers((prev) =>
+                      prev.map((s) => (s.id === id ? {...s, vocalSelectivity} : s)),
+                    )
+                  }
+                  onChangeAttenuationDb={(id, otherTurnAttenuationDb) =>
+                    setSpeakers((prev) =>
+                      prev.map((s) =>
+                        s.id === id ? {...s, otherTurnAttenuationDb} : s,
+                      ),
+                    )
+                  }
+                  onChangeReleaseMs={(id, releaseMs) =>
+                    setSpeakers((prev) =>
+                      prev.map((s) => (s.id === id ? {...s, releaseMs} : s)),
+                    )
+                  }
+                  onChangePresence={handleChangePresence}
+                  onChangeBinaural={handleChangeBinaural}
+                  onSelectSpeakerColor={handleSelectSpeakerColor}
+                  onUpdateVoicePrint={handleUpdateVoicePrint}
+                  onDownloadSpeakerWav={handleDownloadSpeakerWav}
+                  onExportBinaural24Bit={handleExportBinaural24Bit}
+                  onApplyProcessedBuffer={(buf, label) => {
+                    cachedNeuralStreamsRef.current = null;
+                    setOriginalBuffer(buf);
+                    setStatusNotice(label);
+                  }}
                 />
               </div>
-
-              <SurgicalTimeline
-                points={points}
-                speakers={speakers}
-                duration={duration}
-                currentTime={currentTime}
-                fps={fps}
-                selectedPointIds={selectedPointIds}
-                onSeek={handleSeek}
-                onSelectPoints={setSelectedPointIds}
-              />
             </div>
+
+            {/* Paso 2: Línea de Tiempo Multipista Real con Ondas Reales y Botones S / M / WAV */}
+            <MultitrackTimeline
+              originalBuffer={originalBuffer}
+              cleanedBuffer={cleanedBuffer}
+              speakerBuffers={speakerBuffers}
+              points={points}
+              speakers={speakers}
+              duration={duration}
+              currentTime={currentTime}
+              fps={fps}
+              isPlaying={isPlaying}
+              loopEnabled={loopEnabled}
+              abMode={abMode}
+              essentialTarget={essentialTarget}
+              selectedPointIds={selectedPointIds}
+              exportingSpeakerId={exportingSpeakerId}
+              onSelectTarget={setEssentialTarget}
+              onTogglePlay={handleTogglePlay}
+              onSeek={handleSeek}
+              onToggleLoop={() => setLoopEnabled((v) => !v)}
+              onChangeAbMode={setAbMode}
+              onToggleSolo={handleToggleSoloSpeaker}
+              onToggleMute={handleToggleMuteSpeaker}
+              onDownloadSpeakerWav={handleDownloadSpeakerWav}
+              onAddSpeaker={handleAddSpeaker}
+              onSelectPoints={setSelectedPointIds}
+            />
           </div>
         )}
 

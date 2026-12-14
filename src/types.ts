@@ -69,8 +69,16 @@ export interface VoiceFingerprint {
   formant1?: number;
   formant2?: number;
   spectralEnvelope?: number[];
+  mfcc?: number[];
   sampleDuration: number;
-  source: 'microfono' | 'fragmento';
+  source: 'auto' | 'microfono' | 'fragmento';
+}
+
+export interface BinauralPosition {
+  enabled: boolean;
+  azimuthDeg: number; // -180 to +180 deg
+  elevationDeg: number; // -45 to +45 deg
+  distanceM: number; // 0.5 to 5.0 m
 }
 
 export interface SpeakerCharacter {
@@ -83,6 +91,8 @@ export interface SpeakerCharacter {
   vocalSelectivity: number; // 0..100 -> Wiener mask exponent p = 1.0..4.0
   otherTurnAttenuationDb: number; // -12..-60 dB (at -60 = total silence)
   releaseMs: number; // 10..200 ms gate release
+  studioPresence: number; // 0..100% harmonic resynthesis (3.5-10 kHz) + warmth (110-220 Hz)
+  binaural: BinauralPosition;
   voicePrint: VoiceFingerprint | null;
 }
 
@@ -111,6 +121,20 @@ export type StudioTab = 'vox3d' | 'stems' | 'herramientas';
 export type MonitorMode = 'audifonos' | 'celular' | 'televisor' | 'mono';
 
 export type LufsPreset = -14 | -23 | -24;
+
+export type WorkflowStep = 1 | 2 | 3;
+
+export type EssentialSoundTarget =
+  | {kind: 'scene'}
+  | {kind: 'speaker'; speakerId: string};
+
+export interface GainReductionTelemetry {
+  peakReductionDb: number;
+  turnGateReductionDb: number;
+  outputPeakDb: number;
+  binauralActive: boolean;
+  presenceActivePct: number;
+}
 
 export interface LoudnessMetrics {
   integratedLufs: number;
